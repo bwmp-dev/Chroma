@@ -204,10 +204,11 @@ pub fn encode_for_sharing(
     end: f64,
     audio: Option<u32>,
     available: u64,
+    progress: impl FnMut(f32) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     // Always flatten the selected range, even if the original fits. It can contain isolated mics.
     let budget = available.min(((end - start) * 2_500_000.0).ceil() as u64);
-    media::export::export(source, path, start, end, budget, audio, |_| {})?;
+    media::export::export(source, path, start, end, budget, audio, progress)?;
     Ok(())
 }
 
@@ -372,7 +373,7 @@ mod tests {
         let shared = dir.path().join("shared.mp4");
         for input in [&source, &path] {
             let audio = media::trim::probe(input).unwrap().audio_indices[0];
-            encode_for_sharing(input, &shared, 0.3, 2.6, Some(audio), 500_000).unwrap();
+            encode_for_sharing(input, &shared, 0.3, 2.6, Some(audio), 500_000, |_| Ok(())).unwrap();
             let info = media::trim::probe(&shared).unwrap();
             assert_eq!(info.audio_tracks.len(), 1);
             assert!((info.duration - 2.3).abs() < 0.1);

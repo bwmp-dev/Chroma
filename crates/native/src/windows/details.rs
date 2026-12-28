@@ -1,3 +1,4 @@
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -5,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use library::clips::{self, Clip};
-use library::editing::{MIN_TRIM, filmstrip_times, set_edge};
+use library::editing::{MIN_TRIM, Sources, filmstrip_times, mix, saved_audio_names, set_edge};
+use library::session::ClipAction;
 use library::{platform, thumbnail};
 use media::frame::{Frame, frame_at};
 use media::player::{Player, PlayerEvent};
@@ -14,6 +16,8 @@ use windows_reactor::*;
 
 use super::card::CardAction;
 use super::keys::{self, Command, Focus};
+use super::mixer::{Mix, Mixer};
+use super::share::{self, Progress, Share, Stop, Target};
 use super::shell::{self, Message, PAGE_MARGIN, SECONDARY_OPACITY, Shell};
 use super::surface::{Bgra, Surface, SurfaceInput};
 use super::timeline::{END_TOLERANCE, Timeline, TimelineChange, TimelineInput};
@@ -35,8 +39,8 @@ pub enum Work {
     Probe(u32, PathBuf),
     Frame(u32, PathBuf, f64),
     Photo(u32, PathBuf),
-    /// Open the clip in a player, which starts paused, with these audio tracks.
-    OpenPlayer(u32, PathBuf, Vec<u32>),
+    /// Open the clip, or its mix, in a player, which starts paused, with these audio tracks.
+    OpenPlayer(u32, PathBuf, Option<Mix>, Vec<u32>),
     Play,
     Pause,
     Seek(f64),
@@ -44,13 +48,27 @@ pub enum Work {
     /// Decode the next picture of the trim strip.
     Strip(u32, PathBuf, f64),
     /// Save a copy of this part of the clip. The number comes back in `Event::Trimmed`.
-    Trim(u32, PathBuf, (f64, f64)),
+    Trim(u32, PathBuf, Option<Mix>, (f64, f64)),
+    /// Send `Event::Mix` with this number once the levels have stayed the same for a while.
+    WaitToMix(u32),
+    /// Mix the clip's audio tracks at these levels.
+    Mix(u32, PathBuf, Vec<(usize, u32)>),
+    /// Why the levels couldn't be applied. None once that no longer matters.
+    MixProblem(Option<String>),
+    /// Copy the clip's file.
+    Copy(PathBuf),
+    /// Save the clip with its levels, and copy that.
+    CopyMix(PathBuf, Mix),
+    Share(u32, Share),
+    /// Rewrite the clip with only these of its original audio tracks, or with all of them.
+    Restore(u32, PathBuf, Option<Vec<&'static str>>),
     /// Return to the library, because this clip is gone. With a notice unless the user deleted it.
     Leave(Option<(PathBuf, String)>),
 }
 
 pub enum Loaded {
-    Info(Result<ClipInfo, String>),
+    /// With the names of the original audio tracks, if some are left out of the file.
+    Info(Result<(ClipInfo, Option<Vec<String>>), String>),
     Frame(Result<Bgra, String>),
     /// The picture and the size of its file's image.
     Photo(Result<(Bgra, (u32, u32)), String>),
@@ -75,6 +93,22 @@ pub enum Event {
     SaveCopy,
     /// Whether the copy was saved.
     Trimmed(u32, bool),
+    /// Change the level of an audio track to this many percent.
+    Level(usize, u32),
+    Mute(usize),
+    ResetLevels,
+    /// The levels have stayed the same for a while.
+    Mix(u32),
+    Mixed(u32, Result<Mix, String>),
+    Copy,
+    Share(Target),
+    Sharing(u32, Progress),
+    Shared(u32),
+    StopSharing,
+    /// Put the game's (or else the microphone's) track back in the file.
+    Restore(bool),
+    /// The size of the file with the track, if that worked.
+    Restored(u32, Option<u64>),
     /// This file is about to be renamed or deleted, so nothing may hold it open.
     Release(PathBuf),
     /// The rename or delete failed.
@@ -110,6 +144,16 @@ struct Open {
     /// The pictures of the trim strip loaded so far.
     strip: Vec<Option<EncodedImage>>,
     strip_loading: bool,
+    mixer: Mixer,
+    /// The names of the original audio tracks, if some are left out of the file.
+    saved_audio: Option<Vec<String>>,
+    sharing: Option<Sharing>,
+}
+
+struct Sharing {
+    target: Target,
+    progress: Progress,
+    stop: Stop,
 }
 
 /// The part of a clip being chosen to save as a copy.
@@ -127,6 +171,8 @@ pub struct Details {
     /// Raised to ignore the results of work that is no longer wanted.
     generation: u32,
     opened: u32,
+    /// Raised for each mix, so only the latest is used.
+    mixes: u32,
     play_button: ElementRef<Button>,
     picture: ElementRef<Border>,
 }
@@ -138,6 +184,12 @@ impl Details {
 
     pub fn is_editing(&self) -> bool {
         self.open.as_ref().is_some_and(|open| open.edit.is_some())
+    }
+
+    pub fn is_sharing(&self) -> bool {
+        self.open
+            .as_ref()
+            .is_some_and(|open| open.sharing.is_some())
     }
 
     pub fn open(&mut self, clip: Clip) -> Vec<Work> {
@@ -160,6 +212,9 @@ impl Details {
             edit: None,
             strip: Vec::new(),
             strip_loading: false,
+            mixer: Mixer::default(),
+            saved_audio: None,
+            sharing: None,
         });
         work.extend(open.load(self.generation));
         work
@@ -167,9 +222,21 @@ impl Details {
 
     pub fn close(&mut self) -> Vec<Work> {
         self.generation += 1;
-        let open = self.open.take();
-        let player = open.is_some_and(|open| open.player);
-        player.then_some(Work::ClosePlayer).into_iter().collect()
+        let Some(mut open) = self.open.take() else {
+            return Vec::new();
+        };
+        if let Some(sharing) = &open.sharing {
+            sharing.stop.stop();
+        }
+        let mut work = open.close_player();
+        work.extend(open.clear_mix_error());
+        work
+    }
+
+    /// Whether the file is being uploaded, which can't be stopped.
+    pub fn is_uploading(&self) -> bool {
+        let sharing = self.open.as_ref().and_then(|open| open.sharing.as_ref());
+        sharing.is_some_and(|sharing| sharing.progress == Progress::Uploading)
     }
 
     pub fn handle(&mut self, event: Event) -> Vec<Work> {
@@ -203,12 +270,81 @@ impl Details {
                 }
                 Vec::new()
             }
+            Event::Level(index, volume) if open.mixer.set(index, volume) => {
+                open.levels_changed(&mut self.mixes, self.generation)
+            }
+            Event::Mute(index) if open.mixer.toggle_mute(index) => {
+                open.levels_changed(&mut self.mixes, self.generation)
+            }
+            Event::ResetLevels if open.mixer.reset() => {
+                open.levels_changed(&mut self.mixes, self.generation)
+            }
+            Event::Level(..) | Event::Mute(_) | Event::ResetLevels => Vec::new(),
+            Event::Mix(id) if open.mixer.waiting == Some(id) => {
+                vec![Work::Mix(id, open.clip.path.clone(), open.mixer.gains())]
+            }
+            Event::Mixed(id, result) if open.mixer.waiting == Some(id) => {
+                open.mixed(result, self.generation)
+            }
+            Event::Mix(_) | Event::Mixed(..) => Vec::new(),
+            Event::Copy if open.can_copy() => {
+                let path = open.clip.path.clone();
+                vec![match open.mixer.mix.clone() {
+                    Some(mix) => Work::CopyMix(path, mix),
+                    None => Work::Copy(path),
+                }]
+            }
+            Event::Copy => Vec::new(),
+            Event::Share(target) if open.can_share() => {
+                vec![Work::Share(self.opened, open.share(target))]
+            }
+            Event::Share(_) => Vec::new(),
+            Event::Sharing(opened, progress) => {
+                if let Some(sharing) = open.sharing.as_mut().filter(|_| opened == self.opened) {
+                    sharing.progress = progress;
+                }
+                Vec::new()
+            }
+            Event::Shared(opened) => {
+                open.sharing.take_if(|_| opened == self.opened);
+                Vec::new()
+            }
+            Event::StopSharing => {
+                if let Some(sharing) = open.sharing.take() {
+                    sharing.stop.stop();
+                }
+                Vec::new()
+            }
+            Event::Restore(game) => {
+                let Some(sources) = open.sources().filter(|_| open.can_restore(game)) else {
+                    return Vec::new();
+                };
+                self.generation += 1;
+                let mut work = open.release();
+                let keep = sources.keep_after_toggle(game);
+                work.push(Work::Restore(self.opened, open.clip.path.clone(), keep));
+                work
+            }
+            Event::Restored(opened, size) if opened == self.opened => {
+                open.released = false;
+                if let Some(size) = size {
+                    open.clip.size = size;
+                    open.info = None;
+                }
+                open.resume(&mut self.mixes, self.generation)
+            }
+            Event::Restored(..) => Vec::new(),
             Event::EnterTime => open.enter_time(self.generation),
             Event::SaveCopy if open.can_save() => {
                 let path = open.clip.path.clone();
                 let edit = open.edit.as_mut().expect("something to save");
                 edit.saving = true;
-                vec![Work::Trim(self.opened, path, edit.range)]
+                vec![Work::Trim(
+                    self.opened,
+                    path,
+                    open.mixer.mix.clone(),
+                    edit.range,
+                )]
             }
             Event::SaveCopy => Vec::new(),
             Event::Trimmed(opened, saved) => {
@@ -227,12 +363,12 @@ impl Details {
             }
             Event::Kept(path) if path == open.clip.path => {
                 open.released = false;
-                open.resume(self.generation)
+                open.resume(&mut self.mixes, self.generation)
             }
             Event::Renamed(old, new) if old == open.clip.path => {
                 open.clip.path = new;
                 open.released = false;
-                open.resume(self.generation)
+                open.resume(&mut self.mixes, self.generation)
             }
             Event::Release(_) | Event::Kept(_) | Event::Renamed(..) => Vec::new(),
             Event::Found(Some(clip)) => {
@@ -244,6 +380,8 @@ impl Details {
                 }
                 self.generation += 1;
                 let mut work = open.release();
+                work.extend(open.clear_mix_error());
+                open.mixer = Mixer::default();
                 open.released = false;
                 open.info = None;
                 open.problem = None;
@@ -273,7 +411,6 @@ impl Details {
     /// What a command does to the clip's file.
     pub fn action(&self, command: Command) -> Option<CardAction> {
         let action = match command {
-            Command::Copy => CardAction::Copy,
             Command::Rename => CardAction::Rename,
             Command::Delete => CardAction::Delete,
             _ => return None,
@@ -358,9 +495,90 @@ impl Open {
     }
 
     /// Loads what is missing after the file was in use.
-    fn resume(&mut self, id: u32) -> Vec<Work> {
-        let work = self.load(id).into_iter();
-        work.chain(self.load_strip(id)).collect()
+    fn resume(&mut self, mixes: &mut u32, id: u32) -> Vec<Work> {
+        let mut work: Vec<_> = self.load(id).into_iter().collect();
+        work.extend(self.load_strip(id));
+        work.extend(self.wait_to_mix(mixes));
+        work
+    }
+
+    /// Stops using the last mix, and goes on playing once there is one with the new levels.
+    fn levels_changed(&mut self, mixes: &mut u32, id: u32) -> Vec<Work> {
+        let mut work = self.close_player();
+        work.extend(self.clear_mix_error());
+        self.mixer.mix = None;
+        self.mixer.waiting = None;
+        work.extend(self.wait_to_mix(mixes));
+        if self.playing {
+            work.extend(self.play(id));
+        }
+        work
+    }
+
+    fn wait_to_mix(&mut self, mixes: &mut u32) -> Option<Work> {
+        if self.released || !self.mixer.needs_mix() {
+            return None;
+        }
+        *mixes += 1;
+        self.mixer.waiting = Some(*mixes);
+        Some(Work::WaitToMix(*mixes))
+    }
+
+    fn mixed(&mut self, result: Result<Mix, String>, id: u32) -> Vec<Work> {
+        self.mixer.waiting = None;
+        match result {
+            Ok(mix) => {
+                self.mixer.mix = Some(mix);
+                if self.playing {
+                    self.play(id)
+                } else {
+                    Vec::new()
+                }
+            }
+            Err(e) => {
+                self.playing = false;
+                self.mixer.error = Some(e.clone());
+                vec![Work::MixProblem(Some(e))]
+            }
+        }
+    }
+
+    fn clear_mix_error(&mut self) -> Option<Work> {
+        self.mixer.error.take().map(|_| Work::MixProblem(None))
+    }
+
+    /// The audio tracks to play, and the only one to share, which has all others in it.
+    fn audio(&self) -> Vec<u32> {
+        if self.mixer.mix.is_some() {
+            return vec![1];
+        }
+        let info = self.info.as_ref();
+        info.map_or_else(Vec::new, |info| info.audio_indices.clone())
+    }
+
+    fn can_copy(&self) -> bool {
+        self.mixer.is_ready() && !self.released
+    }
+
+    fn can_share(&self) -> bool {
+        self.duration() > 0.0 && self.can_copy() && self.edit.is_none() && self.sharing.is_none()
+    }
+
+    fn share(&mut self, target: Target) -> Share {
+        let stop = Stop::default();
+        self.sharing = Some(Sharing {
+            target,
+            progress: Progress::Encoding(0.0),
+            stop: stop.clone(),
+        });
+        Share {
+            path: self.clip.path.clone(),
+            mix: self.mixer.mix.clone(),
+            duration: self.duration(),
+            audio: self.audio().first().copied(),
+            target,
+            stop,
+        }
     }
 
     fn start_editing(&mut self, id: u32) -> Vec<Work> {
@@ -399,11 +617,32 @@ impl Open {
         }
     }
 
+    fn sources(&self) -> Option<Sources> {
+        let info = self.info.as_ref()?;
+        Some(Sources::of(&info.audio_tracks, self.saved_audio.as_deref()))
+    }
+
+    /// Which tracks can be put back: true for the game's, false for the microphone's.
+    fn missing_tracks(&self) -> Vec<bool> {
+        let Some(Sources { game, mic }) = self.sources() else {
+            return Vec::new();
+        };
+        let tracks = [(true, game), (false, mic)].into_iter();
+        let missing = tracks.filter(|(_, in_file)| *in_file == Some(false));
+        missing.map(|(game, _)| game).collect()
+    }
+
+    /// Whether the game's (or else the microphone's) track can be put back now. The levels start
+    /// over afterwards, so they must not have been changed.
+    fn can_restore(&self, game: bool) -> bool {
+        self.missing_tracks().contains(&game) && self.can_share() && self.mixer.mix.is_none()
+    }
+
     fn can_save(&self) -> bool {
         self.edit.as_ref().is_some_and(|edit| {
             let (start, end) = edit.range;
             let whole = start <= END_TOLERANCE && end >= self.duration() - END_TOLERANCE;
-            !whole && !edit.saving && !self.released && end - start > MIN_TRIM / 2.0
+            !whole && !edit.saving && self.can_copy() && end - start > MIN_TRIM / 2.0
         })
     }
 
@@ -413,6 +652,7 @@ impl Open {
         self.playing = false;
         self.released = true;
         self.strip_loading = false;
+        self.mixer.waiting = None;
         self.close_player()
     }
 
@@ -423,7 +663,9 @@ impl Open {
 
     fn loaded(&mut self, loaded: Loaded, id: u32) -> Vec<Work> {
         match loaded {
-            Loaded::Info(Ok(info)) => {
+            Loaded::Info(Ok((info, saved_audio))) => {
+                self.mixer = Mixer::new(&info.audio_tracks);
+                self.saved_audio = saved_audio;
                 self.size = Some((info.width, info.height));
                 self.position = self.position.min(info.duration);
                 self.info = Some(info);
@@ -513,7 +755,7 @@ impl Open {
     }
 
     fn toggle_play(&mut self, id: u32) -> Vec<Work> {
-        if !self.has_player() || self.released {
+        if !self.has_player() || self.released || self.mixer.error.is_some() {
             return Vec::new();
         }
         self.settled = false;
@@ -536,6 +778,10 @@ impl Open {
 
     fn play(&mut self, id: u32) -> Vec<Work> {
         let mut work = Vec::new();
+        // Otherwise it starts once the levels are mixed.
+        if !self.mixer.is_ready() {
+            return work;
+        }
         self.problem = None;
         self.wanted = None;
         self.settled = false;
@@ -548,9 +794,8 @@ impl Open {
         if !self.player {
             self.player = true;
             self.sought = true;
-            let info = self.info.as_ref();
-            let tracks = info.map_or_else(Vec::new, |info| info.audio_indices.clone());
-            work.push(Work::OpenPlayer(id, self.clip.path.clone(), tracks));
+            let (path, mix) = (self.clip.path.clone(), self.mixer.mix.clone());
+            work.push(Work::OpenPlayer(id, path, mix, self.audio()));
         }
         if self.sought {
             work.push(Work::Seek(self.position));
@@ -569,6 +814,7 @@ impl Open {
         if self.player {
             return self.pause_at(seconds);
         }
+        self.playing = false;
         self.position = seconds;
         self.sought = true;
         self.wanted = Some(seconds);
@@ -602,7 +848,11 @@ impl Open {
         };
         let mut primary = vec![
             button(favorite_label, favorite_icon, CardAction::Favorite),
-            button("Copy", Symbol::Copy, CardAction::Copy),
+            AppBarButton::new()
+                .label("Copy")
+                .icon(Symbol::Copy)
+                .is_enabled(self.can_copy())
+                .on_click(context.callback(|()| Message::Details(Event::Copy))),
         ];
         if self.has_player() {
             primary.push(
@@ -613,18 +863,36 @@ impl Open {
                     .on_click(context.callback(|()| Message::Details(Event::Edit(true)))),
             );
         }
-        let commands = CommandBar::new()
-            .primary_commands(primary.into_iter().map(View::from).collect::<Vec<_>>())
-            .secondary_commands((
-                button("Rename", Symbol::Rename, CardAction::Rename),
-                button(platform::REVEAL_LABEL, Symbol::Folder, CardAction::Reveal),
-                button(
-                    "Open in default app",
-                    Symbol::OpenFile,
-                    CardAction::OpenInApp,
-                ),
-                button("Delete", Symbol::Delete, CardAction::Delete),
-            ));
+        let mut secondary = vec![
+            button("Rename", Symbol::Rename, CardAction::Rename),
+            button(platform::REVEAL_LABEL, Symbol::Folder, CardAction::Reveal),
+            button(
+                "Open in default app",
+                Symbol::OpenFile,
+                CardAction::OpenInApp,
+            ),
+            button("Delete", Symbol::Delete, CardAction::Delete),
+        ];
+        secondary.extend(self.missing_tracks().into_iter().map(|game| {
+            let track = if game { "game" } else { "microphone" };
+            AppBarButton::new()
+                .label(format!("Restore {track} track"))
+                .icon(Symbol::Undo)
+                .is_enabled(self.can_restore(game))
+                .on_click(context.callback(move |()| Message::Details(Event::Restore(game))))
+        }));
+        let views = |buttons: Vec<AppBarButton>| buttons.into_iter().map(View::from);
+        let bar = CommandBar::new()
+            .primary_commands(views(primary).collect::<Vec<_>>())
+            .secondary_commands(views(secondary).collect::<Vec<_>>());
+        let share = self
+            .has_player()
+            .then(|| keyed("share", self.share_button(context)));
+        let commands = StackPanel::new()
+            .vertical_alignment(VerticalAlignment::Top)
+            .orientation(Orientation::Horizontal)
+            .spacing(8.0)
+            .keyed_children(share.into_iter().chain([keyed("bar", bar)]));
         Grid::new()
             .columns([GridLength::STAR, GridLength::Auto])
             .column_spacing(16.0)
@@ -643,6 +911,25 @@ impl Open {
                     .content(commands),
             ))
             .into()
+    }
+
+    fn share_button(&self, context: &ViewContext<Shell>) -> View {
+        let items = Target::ALL.map(|target| MenuItem::item(target.label(), target.label()));
+        let menu = Menu::new(
+            items,
+            context.callback(|key: Key| {
+                let target = Target::ALL
+                    .into_iter()
+                    .find(|target| key.as_str() == Some(&target.label()))
+                    .expect("the menu only offers targets");
+                Message::Details(Event::Share(target))
+            }),
+        );
+        DropDownButton::new()
+            .content("Share")
+            .is_enabled(self.can_share())
+            .vertical_alignment(VerticalAlignment::Center)
+            .menu(menu)
     }
 
     fn content(
@@ -691,8 +978,16 @@ impl Open {
         if let Some(edit) = &self.edit {
             parts.push(keyed("trim", self.trim(edit, context)));
         }
+        if let Some(sharing) = &self.sharing {
+            parts.push(keyed("sharing", sharing.view(context)));
+        }
         Grid::new()
-            .rows([GridLength::STAR, GridLength::Auto, GridLength::Auto])
+            .rows([
+                GridLength::STAR,
+                GridLength::Auto,
+                GridLength::Auto,
+                GridLength::Auto,
+            ])
             .margin(Thickness::new(0.0, 16.0, 0.0, PAGE_MARGIN))
             .row_spacing(12.0)
             .keyed_children(parts)
@@ -757,11 +1052,26 @@ impl Open {
             .grid_column(2)
             .text(format!("{} / {}", time(self.position), time(duration)))
             .vertical_alignment(VerticalAlignment::Center);
+        let levels = Border::new()
+            .grid_column(3)
+            .vertical_alignment(VerticalAlignment::Center)
+            .on_preview_key_down(on_key(Focus::Commands, context))
+            .content(self.mixer.view(context));
         Grid::new()
             .grid_row(1)
-            .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+            .columns([
+                GridLength::Auto,
+                GridLength::STAR,
+                GridLength::Auto,
+                GridLength::Auto,
+            ])
             .column_spacing(12.0)
-            .keyed_children([keyed("play", play), position, keyed("time", time)])
+            .keyed_children([
+                keyed("play", play),
+                position,
+                keyed("time", time),
+                keyed("levels", levels),
+            ])
             .into()
     }
 
@@ -839,6 +1149,53 @@ impl Open {
     }
 }
 
+impl Sharing {
+    fn view(&self, context: &ViewContext<Shell>) -> View {
+        let label = match (self.progress, self.target) {
+            (Progress::Uploading, _) => "Uploading…",
+            (_, Target::Discord(_)) => "Making a copy for Discord…",
+            (_, Target::Upload) => "Preparing the upload…",
+        };
+        let bar = ProgressBar::new()
+            .grid_column(1)
+            .automation_name(label)
+            .vertical_alignment(VerticalAlignment::Center);
+        let bar = match self.progress {
+            Progress::Encoding(value) => bar.value(f64::from(value) * 100.0),
+            Progress::Uploading => bar.is_indeterminate(true),
+        };
+        let mut parts = vec![
+            keyed(
+                "label",
+                TextBlock::new()
+                    .text(label)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .automation_live_setting(AutomationLiveSetting::Polite),
+            ),
+            keyed("bar", bar),
+        ];
+        // An upload can't be stopped.
+        if self.progress != Progress::Uploading {
+            let stop = Button::new()
+                .automation_name("Cancel sharing")
+                .content("Cancel")
+                .on_click(context.callback(|()| Message::Details(Event::StopSharing)));
+            parts.push(keyed("stop", Border::new().grid_column(2).content(stop)));
+        }
+        Border::new()
+            .grid_row(3)
+            .on_preview_key_down(on_key(Focus::Trim, context))
+            .content(
+                Grid::new()
+                    .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+                    .column_spacing(12.0)
+                    .min_height(32.0)
+                    .keyed_children(parts),
+            )
+            .into()
+    }
+}
+
 fn on_key(focus: Focus, context: &ViewContext<Shell>) -> RoutedCallback<KeyEventInfo> {
     let run = context.callback(Message::Key);
     keys::on_key(focus, move |command| run.call(command))
@@ -859,7 +1216,8 @@ fn text(e: anyhow::Error) -> String {
 }
 
 pub fn read(path: &Path) -> Loaded {
-    Loaded::Info(probe(path).map_err(text))
+    let info = probe(path).map(|info| (info, saved_audio_names(path)));
+    Loaded::Info(info.map_err(text))
 }
 
 pub fn decode(path: &Path, seconds: f64) -> Loaded {
@@ -873,11 +1231,40 @@ pub fn decode_strip(path: &Path, seconds: f64) -> Loaded {
     Loaded::Strip(png.map(EncodedImage::new))
 }
 
-/// Saves a part of a clip next to it. Returns the new file and its length in seconds.
-pub fn save_copy(path: &Path, (start, end): (f64, f64)) -> Result<(PathBuf, f64), String> {
+/// Saves a part of a clip, or of its mix, next to it. Returns the new file and its length in
+/// seconds.
+pub fn save_copy(
+    path: &Path,
+    mix: Option<&Mix>,
+    (start, end): (f64, f64),
+) -> Result<(PathBuf, f64), String> {
     let copy = clips::sibling_path(path, "trim");
-    let from = media::trim::trim(path, &copy, start, end).map_err(text)?;
+    let source = mix.map_or_else(|| path.into(), Mix::path);
+    let from = media::trim::trim(&source, &copy, start, end).map_err(text)?;
     Ok((copy, end - from))
+}
+
+pub fn mix_levels(path: &Path, gains: &[(usize, u32)]) -> Result<Mix, String> {
+    mix(path, gains).map(Mix::new).map_err(text)
+}
+
+/// Saves a clip's mix next to it and copies that. Returns what to tell the user.
+pub fn copy_mix(path: &Path, mix: &Mix) -> Result<String, String> {
+    let copy = share::save_next_to(&mix.path(), path, "mix")
+        .map_err(|e| ClipAction::Copy.failure(&text(e)))?;
+    let name = copy.file_name().unwrap_or_default().to_string_lossy();
+    match clips::copy_to_clipboard(&copy) {
+        Ok(()) => Ok(format!("Saved and copied {name}")),
+        Err(e) => Err(format!("Saved {name}, but couldn't copy it: {e}")),
+    }
+}
+
+/// Rewrites a clip with only some of its original audio tracks, or with all of them. Returns its
+/// new size.
+pub fn restore(path: &Path, keep: Option<&[&str]>) -> Result<u64, String> {
+    media::trim::set_audio(path, &protocol::muted_audio_path(path), keep)
+        .and_then(|()| Ok(fs::metadata(path)?.len()))
+        .map_err(|e| format!("Couldn't change the clip's audio: {e:#}"))
 }
 
 pub fn decode_photo(path: &Path) -> Loaded {
@@ -941,14 +1328,20 @@ mod tests {
         }
     }
 
+    const AUDIO: [&str; 3] = [
+        "Desktop + mic",
+        protocol::DESKTOP_AUDIO_TRACK,
+        protocol::MIC_TRACK,
+    ];
+
     fn info() -> ClipInfo {
         ClipInfo {
             duration: 60.0,
             width: 1920,
             height: 1080,
             video_codec: "avc1".into(),
-            audio_tracks: vec!["Mix".into()],
-            audio_indices: vec![1],
+            audio_tracks: AUDIO.map(String::from).into(),
+            audio_indices: vec![1, 2, 3],
             keyframes: vec![0.0],
         }
     }
@@ -978,7 +1371,7 @@ mod tests {
     fn ready() -> Details {
         let mut details = Details::default();
         details.open(clip("a.mp4"));
-        loaded(&mut details, Loaded::Info(Ok(info())));
+        loaded(&mut details, Loaded::Info(Ok((info(), None))));
         loaded(&mut details, Loaded::Frame(Ok(picture())));
         details
     }
@@ -1005,7 +1398,7 @@ mod tests {
         let work = details.open(clip("a.mp4"));
         let id = details.generation;
         assert_eq!(work, [Work::Probe(id, "a.mp4".into())]);
-        let work = loaded(&mut details, Loaded::Info(Ok(info())));
+        let work = loaded(&mut details, Loaded::Info(Ok((info(), None))));
         assert_eq!(work, [Work::Frame(id, "a.mp4".into(), 0.0)]);
         assert_eq!(loaded(&mut details, Loaded::Frame(Ok(picture()))), []);
         assert!(details.open.as_ref().unwrap().image.is_some());
@@ -1029,7 +1422,7 @@ mod tests {
         details.open(clip("a.mp4"));
         let old = details.generation;
         details.open(clip("b.mp4"));
-        let late = Event::Loaded(old, Loaded::Info(Ok(info())));
+        let late = Event::Loaded(old, Loaded::Info(Ok((info(), None))));
         assert_eq!(details.handle(late), []);
         let late = Event::Loaded(old, Loaded::Frame(Ok(picture())));
         assert_eq!(details.handle(late), []);
@@ -1037,7 +1430,7 @@ mod tests {
         assert!(open.info.is_none() && open.image.is_none());
 
         details.close();
-        let late = Event::Loaded(old + 1, Loaded::Info(Ok(info())));
+        let late = Event::Loaded(old + 1, Loaded::Info(Ok((info(), None))));
         assert_eq!(details.handle(late), []);
     }
 
@@ -1077,7 +1470,7 @@ mod tests {
         assert_eq!(
             details.handle(Event::TogglePlay),
             [
-                Work::OpenPlayer(id, "a.mp4".into(), vec![1]),
+                Work::OpenPlayer(id, "a.mp4".into(), None, vec![1, 2, 3]),
                 Work::Seek(3.0),
                 Work::Play
             ]
@@ -1123,7 +1516,7 @@ mod tests {
         assert_eq!(
             details.handle(Event::TogglePlay),
             [
-                Work::OpenPlayer(id, "a.mp4".into(), vec![1]),
+                Work::OpenPlayer(id, "a.mp4".into(), None, vec![1, 2, 3]),
                 Work::Seek(10.0),
                 Work::Play
             ]
@@ -1151,7 +1544,7 @@ mod tests {
         let mut details = Details::default();
         details.open(clip("a.mp4"));
         assert_eq!(details.handle(Event::TogglePlay), []);
-        let work = loaded(&mut details, Loaded::Info(Ok(info())));
+        let work = loaded(&mut details, Loaded::Info(Ok((info(), None))));
         assert!(work.contains(&Work::Play));
     }
 
@@ -1321,7 +1714,7 @@ mod tests {
     #[test]
     fn a_copy_is_saved_once_and_ends_editing() {
         let mut details = editing();
-        let saving = Work::Trim(details.opened, "a.mp4".into(), (10.0, 20.0));
+        let saving = Work::Trim(details.opened, "a.mp4".into(), None, (10.0, 20.0));
         assert_eq!(details.handle(Event::SaveCopy), [saving]);
         assert_eq!(details.handle(Event::SaveCopy), []);
         details.handle(Event::Edit(false));
@@ -1366,12 +1759,264 @@ mod tests {
         assert!(!open.has_player());
         assert_eq!(details.handle(Event::TogglePlay), []);
         for (command, action) in [
-            (Command::Copy, CardAction::Copy("a.mp4".into())),
             (Command::Rename, CardAction::Rename("a.mp4".into())),
             (Command::Delete, CardAction::Delete("a.mp4".into())),
         ] {
             assert_eq!(details.action(command), Some(action));
         }
+        assert_eq!(details.handle(Event::Copy), [Work::Copy("a.mp4".into())]);
+    }
+
+    fn a_mix() -> Mix {
+        Mix::new(tempfile::tempdir().unwrap())
+    }
+
+    /// Turns the microphone of `details` down to 40%. Returns the mix with that level.
+    fn mixed(details: &mut Details) -> Mix {
+        details.handle(Event::Level(1, 40));
+        let mix = a_mix();
+        details.handle(Event::Mixed(details.mixes, Ok(mix.clone())));
+        mix
+    }
+
+    #[test]
+    fn newer_level_change_replaces_an_older_mix() {
+        let mut details = ready();
+        let work = details.handle(Event::Level(1, 40));
+        let first = details.mixes;
+        assert_eq!(work, [Work::WaitToMix(first)]);
+        let levels = |mic| vec![(1, 100), (2, mic)];
+        let work = details.handle(Event::Mix(first));
+        assert_eq!(work, [Work::Mix(first, "a.mp4".into(), levels(40))]);
+
+        let work = details.handle(Event::Level(1, 30));
+        let second = details.mixes;
+        assert!(second != first);
+        assert_eq!(work, [Work::WaitToMix(second)]);
+        assert_eq!(details.handle(Event::Mix(first)), []);
+        details.handle(Event::Mixed(first, Ok(a_mix())));
+        let mixer = |details: &Details| {
+            let mixer = &details.open.as_ref().unwrap().mixer;
+            (mixer.waiting, mixer.mix.clone())
+        };
+        assert_eq!(mixer(&details), (Some(second), None));
+        let mix = a_mix();
+        details.handle(Event::Mixed(second, Ok(mix.clone())));
+        assert_eq!(mixer(&details), (None, Some(mix)));
+        assert_eq!(details.handle(Event::Level(1, 30)), []);
+
+        details.handle(Event::Level(1, 20));
+        details.open(clip("b.mp4"));
+        details.handle(Event::Mixed(details.mixes, Ok(a_mix())));
+        assert_eq!(mixer(&details), (None, None));
+    }
+
+    #[test]
+    fn changing_a_level_while_playing_goes_on_at_the_same_time() {
+        let mut details = playing(20.0);
+        let work = details.handle(Event::Mute(1));
+        assert_eq!(work, [Work::ClosePlayer, Work::WaitToMix(details.mixes)]);
+        assert!(is_playing(&details));
+        let mix = a_mix();
+        let work = details.handle(Event::Mixed(details.mixes, Ok(mix.clone())));
+        let id = details.generation;
+        assert_eq!(
+            work,
+            [
+                Work::OpenPlayer(id, "a.mp4".into(), Some(mix), vec![1]),
+                Work::Seek(20.0),
+                Work::Play
+            ]
+        );
+    }
+
+    #[test]
+    fn playing_and_pausing_wait_for_the_mix() {
+        let mut details = ready();
+        details.handle(Event::Mute(0));
+        assert_eq!(details.handle(Event::TogglePlay), []);
+        assert!(is_playing(&details));
+        assert_eq!(details.handle(Event::TogglePlay), []);
+        assert_eq!(details.handle(Event::Mixed(details.mixes, Ok(a_mix()))), []);
+        assert!(!is_playing(&details));
+
+        details.handle(Event::Mute(0));
+        details.handle(Event::TogglePlay);
+        details.handle(Event::Seek(5.0));
+        assert!(!is_playing(&details));
+    }
+
+    #[test]
+    fn reset_uses_the_original_audio() {
+        let mut details = ready();
+        mixed(&mut details);
+        assert_eq!(details.handle(Event::ResetLevels), []);
+        let id = details.generation;
+        let work = details.handle(Event::TogglePlay);
+        let original = Work::OpenPlayer(id, "a.mp4".into(), None, vec![1, 2, 3]);
+        assert_eq!(work[0], original);
+
+        details.handle(Event::Level(0, 150));
+        let late = details.mixes;
+        let work = details.handle(Event::ResetLevels);
+        assert_eq!(work[0], original);
+        details.handle(Event::Mixed(late, Ok(a_mix())));
+        assert_eq!(details.open.as_ref().unwrap().mixer.mix, None);
+    }
+
+    #[test]
+    fn a_failed_mix_is_reported_and_never_replaced_by_the_original() {
+        let mut details = playing(20.0);
+        details.handle(Event::Level(1, 40));
+        let work = details.handle(Event::Mixed(details.mixes, Err("disk full".into())));
+        assert_eq!(work, [Work::MixProblem(Some("disk full".into()))]);
+        assert!(!is_playing(&details));
+        for event in [Event::TogglePlay, Event::Copy, Event::Share(Target::Upload)] {
+            assert_eq!(details.handle(event), []);
+        }
+        let work = details.handle(Event::ResetLevels);
+        assert_eq!(work, [Work::MixProblem(None)]);
+        assert_eq!(details.handle(Event::TogglePlay).len(), 3);
+    }
+
+    #[test]
+    fn a_mix_interrupted_by_a_rename_starts_over() {
+        let mut details = ready();
+        details.handle(Event::Level(1, 40));
+        let first = details.mixes;
+        details.handle(Event::Release("a.mp4".into()));
+        details.handle(Event::Mixed(first, Ok(a_mix())));
+        let work = details.handle(Event::Renamed("a.mp4".into(), "b.mp4".into()));
+        assert_eq!(work, [Work::WaitToMix(details.mixes)]);
+        assert!(details.mixes != first);
+        let mix = a_mix();
+        details.handle(Event::Mixed(details.mixes, Ok(mix.clone())));
+
+        details.handle(Event::Release("b.mp4".into()));
+        let work = details.handle(Event::Kept("b.mp4".into()));
+        assert_eq!(work, []);
+        assert_eq!(details.open.as_ref().unwrap().mixer.mix, Some(mix));
+    }
+
+    #[test]
+    fn copies_have_the_chosen_levels() {
+        let mut details = editing();
+        assert_eq!(details.handle(Event::Copy), [Work::Copy("a.mp4".into())]);
+        details.handle(Event::Level(1, 40));
+        assert_eq!(details.handle(Event::Copy), []);
+        assert_eq!(details.handle(Event::SaveCopy), []);
+        let mix = a_mix();
+        details.handle(Event::Mixed(details.mixes, Ok(mix.clone())));
+        let work = details.handle(Event::Copy);
+        assert_eq!(work, [Work::CopyMix("a.mp4".into(), mix.clone())]);
+        let work = details.handle(Event::SaveCopy);
+        let range = (10.0, 20.0);
+        let trim = Work::Trim(details.opened, "a.mp4".into(), Some(mix), range);
+        assert_eq!(work, [trim]);
+    }
+
+    fn sharing(details: &Details) -> Option<Progress> {
+        let sharing = details.open.as_ref()?.sharing.as_ref()?;
+        Some(sharing.progress)
+    }
+
+    #[test]
+    fn sharing_waits_for_the_mix() {
+        let mut details = ready();
+        details.handle(Event::Level(1, 40));
+        assert_eq!(details.handle(Event::Share(Target::Discord(10))), []);
+        let mix = a_mix();
+        details.handle(Event::Mixed(details.mixes, Ok(mix.clone())));
+        let work = details.handle(Event::Share(Target::Discord(10)));
+        let [Work::Share(opened, share)] = &work[..] else {
+            panic!("{work:?}");
+        };
+        assert_eq!((share.mix.as_ref(), share.audio), (Some(&mix), Some(1)));
+        assert_eq!((share.duration, share.target), (60.0, Target::Discord(10)));
+        assert_eq!(sharing(&details), Some(Progress::Encoding(0.0)));
+        assert_eq!(details.handle(Event::Share(Target::Upload)), []);
+
+        let opened = *opened;
+        details.handle(Event::Sharing(opened, Progress::Uploading));
+        assert_eq!(sharing(&details), Some(Progress::Uploading));
+        details.handle(Event::Shared(opened + 1));
+        assert!(details.is_sharing());
+        details.handle(Event::Shared(opened));
+        assert!(!details.is_sharing());
+        let mut details = ready();
+        let work = details.handle(Event::Share(Target::Upload));
+        assert!(matches!(&work[..], [Work::Share(_, share)] if share.mix.is_none()));
+    }
+
+    #[test]
+    fn only_a_readable_clip_can_be_shared() {
+        let mut details = Details::default();
+        details.open(clip("a.png"));
+        assert_eq!(details.handle(Event::Share(Target::Upload)), []);
+        details.open(clip("a.mp4"));
+        assert_eq!(details.handle(Event::Share(Target::Upload)), []);
+        let mut details = editing();
+        assert_eq!(details.handle(Event::Share(Target::Upload)), []);
+    }
+
+    #[test]
+    fn stopping_or_leaving_tells_the_export_to_stop() {
+        for event in [Event::StopSharing, Event::Found(None)] {
+            let mut details = ready();
+            let work = details.handle(Event::Share(Target::Upload));
+            let [Work::Share(_, share)] = &work[..] else {
+                panic!("{work:?}");
+            };
+            assert!(!share.stop.is_stopped());
+            details.handle(event);
+            assert!(share.stop.is_stopped() && !details.is_sharing());
+        }
+    }
+
+    #[test]
+    fn a_track_left_out_of_the_file_can_be_put_back() {
+        let mut details = Details::default();
+        details.open(clip("a.mp4"));
+        let without_mic = || {
+            let mut info = info();
+            info.audio_tracks = vec![protocol::DESKTOP_AUDIO_TRACK.into()];
+            info.audio_indices = vec![1];
+            Loaded::Info(Ok((info, Some(AUDIO.map(String::from).into()))))
+        };
+        loaded(&mut details, without_mic());
+        loaded(&mut details, Loaded::Frame(Ok(picture())));
+        let missing = |details: &Details| details.open.as_ref().unwrap().missing_tracks();
+        assert_eq!(missing(&details), [false]);
+        assert_eq!(details.handle(Event::Restore(true)), []);
+
+        details.handle(Event::TogglePlay);
+        let work = details.handle(Event::Restore(false));
+        let restore = Work::Restore(details.opened, "a.mp4".into(), None);
+        assert_eq!(work, [Work::ClosePlayer, restore]);
+        assert_eq!(details.handle(Event::TogglePlay), []);
+        details.handle(Event::Restored(details.opened, None));
+        assert_eq!(missing(&details), [false]);
+
+        details.handle(Event::Restore(false));
+        let work = details.handle(Event::Restored(details.opened, Some(2048)));
+        assert_eq!(work, [Work::Probe(details.generation, "a.mp4".into())]);
+        loaded(&mut details, Loaded::Info(Ok((info(), None))));
+        assert!(missing(&details).is_empty());
+        let mut found = clip("a.mp4");
+        found.size = 2048;
+        assert_eq!(details.handle(Event::Found(Some(found))), []);
+    }
+
+    #[test]
+    fn a_track_is_not_put_back_while_the_file_is_in_use() {
+        let mut details = ready();
+        details.open.as_mut().unwrap().saved_audio = Some(AUDIO.map(String::from).into());
+        let info = &mut details.open.as_mut().unwrap().info;
+        info.as_mut().unwrap().audio_tracks.pop();
+        details.handle(Event::Share(Target::Upload));
+        assert_eq!(details.handle(Event::Restore(false)), []);
+        details.handle(Event::StopSharing);
+        assert_eq!(details.handle(Event::Restore(false)).len(), 1);
     }
 
     #[test]

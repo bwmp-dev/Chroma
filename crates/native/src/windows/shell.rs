@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -13,10 +14,14 @@ use protocol::Mode;
 use windows_reactor::*;
 
 use super::card::CardAction;
+use super::closing;
 use super::details::{self, Details, Loaded};
+use super::dialogs::{self, Dialog};
 use super::keys::{self, Command, Focus};
 use super::library::{self as grid, Library};
+use super::mixer::{self, Mix};
 use super::settings::{self, Settings, Work};
+use super::share::{Share, Target};
 
 const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -74,6 +79,9 @@ pub enum Action {
     Screenshot,
     /// Saving a part of a clip. The notice is about the new clip, if it was saved.
     Trim,
+    /// Changing the audio of the open clip.
+    Audio,
+    Share,
     Clip(ClipAction),
 }
 
@@ -176,7 +184,14 @@ pub struct Shell {
     library: Library,
     /// Covers the library page while a clip is open.
     details: Details,
-    player: Option<Player>,
+    /// With the mix it plays, whose file can only be deleted after the player is closed.
+    player: Option<(Player, Option<Mix>)>,
+    /// Started again by each change of an audio level.
+    mix_timer: Option<ComponentTimer>,
+    /// What the user has to confirm first, because it stops sharing the clip.
+    leaving: Option<Box<Message>>,
+    /// Whether to ask before the window closes.
+    ask: Rc<Cell<bool>>,
     settings: Settings,
     narrow: bool,
     /// Whether the user opened the pane while it is hidden at narrow widths.
@@ -212,7 +227,29 @@ pub enum Message {
     Details(details::Event),
     /// The page and the clip it was asked on, and the new clip with its length in seconds.
     Trimmed(u32, PathBuf, Result<(PathBuf, f64), String>),
+    /// The clip whose mix was copied, and what to tell the user.
+    MixCopied(PathBuf, Result<String, String>),
+    Shared(u32, Share, Result<String, String>),
+    /// The page and the clip whose audio was changed, and its new size.
+    Restored(u32, PathBuf, Result<u64, String>),
+    /// The user closed the window while a clip was being shared.
+    CloseRequested,
     Settings(settings::Event),
+}
+
+impl Message {
+    /// Whether it leaves the page of the open clip.
+    fn leaves(&self, editing: bool) -> bool {
+        match self {
+            Self::Navigate(page) => page.is_some(),
+            Self::Key(Command::Cancel) => !editing,
+            Self::Search(_)
+            | Self::Key(Command::Back | Command::Settings)
+            | Self::Library(grid::Event::Card(CardAction::Open(_)))
+            | Self::CloseRequested => true,
+            _ => false,
+        }
+    }
 }
 
 impl Component for Shell {
@@ -234,6 +271,9 @@ impl Component for Shell {
             ),
             details: Details::default(),
             player: None,
+            mix_timer: None,
+            leaving: None,
+            ask: Rc::default(),
             settings: Settings::default(),
             narrow: false,
             pane_open: false,
@@ -250,9 +290,22 @@ impl Component for Shell {
     }
 
     fn update(&mut self, message: Message, context: &ComponentContext<Self>) {
+        if self.details.is_sharing() && message.leaves(self.details.is_editing()) {
+            if let Message::Search(text) = &message {
+                self.search.clone_from(text);
+                self.show_library(context);
+            }
+            self.leaving = Some(Box::new(message));
+            self.follow_sharing();
+            return;
+        }
         match message {
             Message::Opened => {
-                _ = context.run_window(|window| {
+                let (ask, sender) = (Rc::clone(&self.ask), context.sender());
+                _ = context.run_window(move |window| {
+                    closing::intercept(window.as_raw(), ask, move || {
+                        _ = sender.send(Message::CloseRequested);
+                    });
                     Message::IconSet(
                         platform::set_window_icon(window.as_raw()).map_err(|e| e.to_string()),
                     )
@@ -343,12 +396,25 @@ impl Component for Shell {
                 };
                 self.update_details(details::Event::Step(step), context);
             }
+            Message::Key(Command::Copy) => self.update_details(details::Event::Copy, context),
             Message::Key(command) => {
                 if let Some(action) = self.details.action(command) {
                     self.update_library(grid::Event::Card(action), context);
                 }
             }
-            Message::Library(event) => self.update_library(event, context),
+            Message::Library(event) => {
+                let answer = match &event {
+                    grid::Event::Dialog(dialogs::Event::Closed(result)) => {
+                        self.leaving.take().zip(Some(*result))
+                    }
+                    _ => None,
+                };
+                self.update_library(event, context);
+                if let Some((message, ContentDialogResult::Primary)) = answer {
+                    self.update_details(details::Event::StopSharing, context);
+                    self.update(*message, context);
+                }
+            }
             Message::Details(event) => self.update_details(event, context),
             Message::Trimmed(opened, clip, result) => {
                 let saved = result.is_ok();
@@ -365,6 +431,30 @@ impl Component for Shell {
                     self.update_library(grid::Event::Session(session::Event::Refresh), context);
                 }
             }
+            Message::MixCopied(clip, result) => {
+                let action = Action::Clip(ClipAction::Copy);
+                self.notices.finish(action, Some(clip), result.map(Some));
+                self.update_library(grid::Event::Session(session::Event::Refresh), context);
+            }
+            Message::Shared(opened, share, result) => {
+                if !share.stop.is_stopped() {
+                    let result = result.map(Some).map_err(|e| match share.target {
+                        Target::Discord(_) => format!("Couldn't make a copy for Discord: {e}"),
+                        Target::Upload => format!("Couldn't upload the clip: {e}"),
+                    });
+                    self.notices.finish(Action::Share, Some(share.path), result);
+                    self.update_details(details::Event::Shared(opened), context);
+                }
+                self.update_library(grid::Event::Session(session::Event::Refresh), context);
+            }
+            Message::Restored(opened, clip, result) => {
+                let size = result.as_ref().ok().copied();
+                self.notices
+                    .finish(Action::Audio, Some(clip), result.map(|_| None));
+                self.update_details(details::Event::Restored(opened, size), context);
+                self.update_library(grid::Event::Session(session::Event::Refresh), context);
+            }
+            Message::CloseRequested => _ = context.close_window(),
             Message::Settings(event) => match self.settings.handle(event) {
                 Some(Work::SaveAutostart(enabled)) => {
                     context.spawn_background(move |_| {
@@ -553,6 +643,22 @@ impl Shell {
         self.run_details(work, context);
     }
 
+    /// Asks before leaving only for as long as the clip is being shared.
+    fn follow_sharing(&mut self) {
+        let sharing = self.details.is_sharing();
+        self.ask.set(sharing);
+        if self.leaving.is_some() {
+            let uploading = self.details.is_uploading();
+            let dialogs = self.library.dialogs_mut();
+            if sharing {
+                dialogs.interrupt(Dialog::StopSharing { uploading });
+            } else {
+                self.leaving = None;
+                dialogs.close();
+            }
+        }
+    }
+
     fn return_to_library(&mut self, context: &ComponentContext<Self>) {
         let work = self.library.focus_selected();
         self.run(work, context);
@@ -571,9 +677,10 @@ impl Shell {
                 details::Work::Photo(id, path) => {
                     load(id, Box::new(move || details::decode_photo(&path)));
                 }
-                details::Work::OpenPlayer(id, path, tracks) => {
+                details::Work::OpenPlayer(id, path, mix, tracks) => {
+                    let path = mix.as_ref().map_or(path, Mix::path);
                     match details::open_player(id, path, tracks, context.completion()) {
-                        Ok(player) => self.player = Some(player),
+                        Ok(player) => self.player = Some((player, mix)),
                         Err(e) => {
                             let error = Loaded::Player(PlayerEvent::Error(e));
                             let event = details::Event::Loaded(id, error);
@@ -581,19 +688,67 @@ impl Shell {
                         }
                     }
                 }
-                details::Work::Play => self.player.iter().for_each(Player::play),
-                details::Work::Pause => self.player.iter().for_each(Player::pause),
+                details::Work::Play => self.player.iter().for_each(|(player, _)| player.play()),
+                details::Work::Pause => self.player.iter().for_each(|(player, _)| player.pause()),
                 details::Work::Seek(seconds) => {
-                    self.player.iter().for_each(|player| player.seek(seconds));
+                    self.player
+                        .iter()
+                        .for_each(|(player, _)| player.seek(seconds));
                 }
                 details::Work::ClosePlayer => self.player = None,
                 details::Work::Strip(id, path, seconds) => {
                     load(id, Box::new(move || details::decode_strip(&path, seconds)));
                 }
-                details::Work::Trim(opened, path, range) => {
+                details::Work::Trim(opened, path, mix, range) => {
                     context.spawn_background(move |_| {
-                        let result = details::save_copy(&path, range);
+                        let result = details::save_copy(&path, mix.as_ref(), range);
                         Message::Trimmed(opened, path, result)
+                    });
+                }
+                details::Work::WaitToMix(id) => {
+                    let message = Message::Details(details::Event::Mix(id));
+                    self.mix_timer = Some(context.set_timeout(mixer::DELAY, message));
+                }
+                details::Work::Mix(id, path, gains) => {
+                    context.spawn_background(move |_| {
+                        let mix = details::mix_levels(&path, &gains);
+                        Message::Details(details::Event::Mixed(id, mix))
+                    });
+                }
+                details::Work::MixProblem(error) => {
+                    let result = error.map_or(Ok(None), |e| {
+                        Err(format!(
+                            "Couldn't change the audio levels: {e}. Reset them to use the \
+                             original audio."
+                        ))
+                    });
+                    self.notices.finish(Action::Audio, None, result);
+                }
+                details::Work::Copy(path) => {
+                    self.update_library(grid::Event::Card(CardAction::Copy(path)), context);
+                }
+                details::Work::CopyMix(path, mix) => {
+                    context.spawn_background(move |_| {
+                        let result = details::copy_mix(&path, &mix);
+                        Message::MixCopied(path, result)
+                    });
+                }
+                details::Work::Share(opened, share) => {
+                    self.notices.0.remove(&Action::Share);
+                    let completion = context.completion();
+                    context.spawn_background(move |_| {
+                        let result = share.run(|progress| {
+                            _ = completion.clone().complete_with(move || {
+                                Message::Details(details::Event::Sharing(opened, progress))
+                            });
+                        });
+                        Message::Shared(opened, share, result)
+                    });
+                }
+                details::Work::Restore(opened, path, keep) => {
+                    context.spawn_background(move |_| {
+                        let result = details::restore(&path, keep.as_deref());
+                        Message::Restored(opened, path, result)
                     });
                 }
                 details::Work::Leave(notice) => {
@@ -608,6 +763,7 @@ impl Shell {
                 }
             }
         }
+        self.follow_sharing();
     }
 
     fn run(
@@ -906,6 +1062,32 @@ mod tests {
             assert_eq!(Page::from_key(key), Some(page), "{key}");
         }
         assert_eq!(Page::from_key("unknown"), None);
+    }
+
+    #[test]
+    fn leaving_during_an_export_asks_first() {
+        let open = || Message::Library(grid::Event::Card(CardAction::Open("b.mp4".into())));
+        for message in [
+            Message::Navigate(Some(Page::Settings)),
+            Message::Search("a".into()),
+            Message::Key(Command::Back),
+            Message::Key(Command::Settings),
+            Message::Key(Command::Cancel),
+            Message::CloseRequested,
+            open(),
+        ] {
+            assert!(message.leaves(false));
+        }
+        for message in [
+            Message::Navigate(None),
+            Message::Key(Command::Search),
+            Message::Key(Command::PlayPause),
+            Message::QueryStatus,
+        ] {
+            assert!(!message.leaves(false));
+        }
+        // Escape only stops editing.
+        assert!(!Message::Key(Command::Cancel).leaves(true));
     }
 
     #[test]

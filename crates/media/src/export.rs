@@ -49,7 +49,8 @@ fn plan(source_width: u32, source_height: u32, source_fps: u32, video_bitrate: f
 
 /// Writes `[start, end)` of `source` to `destination`, aiming to stay under `max_bytes`, with the
 /// the audio track at `audio_track` (see [`crate::trim::ClipInfo::audio_indices`]) or none.
-/// Reports progress from 0 to 1. Returns the size written.
+/// Reports progress from 0 to 1, and stops if that fails. Returns the size written. Nothing is left
+/// at `destination` after an error.
 pub fn export(
     source: &Path,
     destination: &Path,
@@ -57,7 +58,7 @@ pub fn export(
     end: f64,
     max_bytes: u64,
     audio_track: Option<u32>,
-    mut progress: impl FnMut(f32),
+    mut progress: impl FnMut(f32) -> Result<()>,
 ) -> Result<u64> {
     if end <= start {
         bail!("the end must be after the start");
@@ -67,7 +68,7 @@ pub fn export(
     for attempt in 0..3 {
         let audio_bits = AUDIO_BITRATE as f64;
         let video_bitrate = (budget * 8.0 / (end - start) - audio_bits).max(MIN_VIDEO_BITRATE);
-        encode(
+        let encoded = encode(
             source,
             destination,
             start,
@@ -75,10 +76,14 @@ pub fn export(
             video_bitrate,
             audio_track,
             &mut |p| progress((attempt as f32 + p) / (attempt as f32 + 1.0)),
-        )?;
+        );
+        if encoded.is_err() {
+            let _ = std::fs::remove_file(destination);
+        }
+        encoded?;
         let written = std::fs::metadata(destination)?.len();
         if written <= max_bytes {
-            progress(1.0);
+            progress(1.0)?;
             return Ok(written);
         }
         budget *= max_bytes as f64 / written as f64 * 0.95;

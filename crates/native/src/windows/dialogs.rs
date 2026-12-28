@@ -20,6 +20,10 @@ pub enum Dialog {
         path: PathBuf,
         title: String,
     },
+    /// Asks before leaving a clip that is being shared. `Shell` acts on the answer.
+    StopSharing {
+        uploading: bool,
+    },
 }
 
 #[derive(Default)]
@@ -50,6 +54,16 @@ impl Dialogs {
             self.shown = Some(dialog);
             self.open = true;
         }
+    }
+
+    /// Shows a dialog even in place of an open one.
+    pub fn interrupt(&mut self, dialog: Dialog) {
+        self.shown = Some(dialog);
+        self.open = true;
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
     }
 
     pub fn handle(&mut self, event: Event) -> Option<session::Event> {
@@ -105,6 +119,34 @@ impl Dialogs {
                 .primary_button_text("Delete")
                 .close_button_text("Cancel")
                 .default_button(ContentDialogButton::Close),
+            Some(Dialog::StopSharing { uploading }) => {
+                let (title, text, leave, stay) = if *uploading {
+                    (
+                        "Leave while the clip is uploading?",
+                        "The upload can't be cancelled, so the clip may still be added to your \
+                         twink.forsale uploads.",
+                        "Leave",
+                        "Stay",
+                    )
+                } else {
+                    (
+                        "Stop sharing this clip?",
+                        "The copy to share isn't finished yet.",
+                        "Stop and leave",
+                        "Keep sharing",
+                    )
+                };
+                dialog
+                    .title(title)
+                    .content(
+                        TextBlock::new()
+                            .text(text)
+                            .text_wrapping(TextWrapping::Wrap),
+                    )
+                    .primary_button_text(leave)
+                    .close_button_text(stay)
+                    .default_button(ContentDialogButton::Close)
+            }
         }
     }
 }

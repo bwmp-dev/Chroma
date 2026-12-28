@@ -14,6 +14,12 @@ use ureq::{
     unversioned::multipart::{Form, Part},
 };
 
+/// Why [`Account::current`] fails before an account is connected.
+pub const NOT_CONNECTED: &str = "Connect twink.forsale in Settings > Sharing.";
+/// Why a request fails when the account's key isn't accepted.
+pub const KEY_REJECTED: &str =
+    "Check your twink.forsale API key and permissions in Settings > Sharing.";
+
 const HOST: &str = "https://twink.forsale";
 const ENDPOINT: &str = "https://twink.forsale/upload";
 
@@ -32,7 +38,7 @@ fn current_key() -> Result<HeaderValue> {
         .or_else(|| env::var_os("JTP_SHAREX_CONFIG"))
         .map(PathBuf::from)
         .or_else(|| dirs::document_dir().map(|dir| dir.join("ShareX/UploadersConfig.json")))
-        .context("Connect twink.forsale in Settings > Sharing.")?;
+        .context(NOT_CONNECTED)?;
     read_profile(&path)
 }
 
@@ -42,8 +48,7 @@ fn profile_path() -> PathBuf {
 }
 
 fn read_profile(path: &Path) -> Result<HeaderValue> {
-    let file = fs::File::open(path)
-        .map_err(|_| anyhow!("Connect twink.forsale in Settings > Sharing."))?;
+    let file = fs::File::open(path).map_err(|_| anyhow!(NOT_CONNECTED))?;
     use std::io::Read;
     let mut bytes = Vec::new();
     file.take(4 * 1024 * 1024 + 1)
@@ -312,7 +317,7 @@ fn response<T: serde::de::DeserializeOwned>(
     match response.status().as_u16() {
         200..=299 => {}
         401 | 403 => {
-            bail!("Check your twink.forsale API key and permissions in Settings > Sharing.")
+            bail!(KEY_REJECTED)
         }
         413 => bail!("The file exceeds the file size or storage limit on twink.forsale."),
         429 => bail!("The twink.forsale upload or request limit has been reached."),

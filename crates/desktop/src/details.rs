@@ -60,7 +60,7 @@ fn share_clip(source: &Path, start: f64, end: f64, audio: Option<u32>) -> anyhow
     let available = account.limits()?.available()?;
     let temp = tempfile::tempdir()?;
     let path = temp.path().join("clip.mp4");
-    encode_for_sharing(source, &path, start, end, audio, available)?;
+    encode_for_sharing(source, &path, start, end, audio, available, |_| Ok(()))?;
     account.send_clip(&path).map(Exported::Link)
 }
 
@@ -546,7 +546,7 @@ impl ClipDetails {
                         end,
                         megabytes * 1_000_000,
                         audio,
-                        |_| {},
+                        |_| Ok(()),
                     )
                     .map(|bytes| Exported::File(destination, bytes))
                 })

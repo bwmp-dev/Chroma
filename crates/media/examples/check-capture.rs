@@ -94,7 +94,7 @@ fn main() -> Result<()> {
     if let Some(target) = args.next() {
         let output = PathBuf::from(target);
         ensure!(!output.exists(), "expected a new export path");
-        chroma_media::export::export(&path, &output, 0.1, 1.6, 1_000_000, None, |_| {})?;
+        chroma_media::export::export(&path, &output, 0.1, 1.6, 1_000_000, None, |_| Ok(()))?;
         let trimmed = trim::probe(&output)?;
         ensure!(
             trimmed.video_codec == "avc1"

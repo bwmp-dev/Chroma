@@ -124,7 +124,8 @@ fn exports_selected_audio_under_the_limit_and_preserves_source() {
         });
         let mut progress = 0.0;
         let written = media::export::export(&source, &path, 0.5, 2.5, 150_000, audio, |value| {
-            progress = value
+            progress = value;
+            Ok(())
         })
         .unwrap();
         assert!(written <= 150_000);

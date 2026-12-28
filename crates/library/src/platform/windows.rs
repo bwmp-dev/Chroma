@@ -11,7 +11,7 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows::Win32::System::Ole::CF_HDROP;
+use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW,
     RegSetKeyValueW,
@@ -144,23 +144,38 @@ fn recycled(result: i32, aborted: bool) -> io::Result<()> {
 /// chat apps and folders.
 pub fn copy_to_clipboard(path: &Path) -> io::Result<()> {
     let list = wide(path, 2);
-    let header = size_of::<DROPFILES>();
-    let size = header + list.len() * 2;
+    let header = DROPFILES {
+        pFiles: size_of::<DROPFILES>() as u32,
+        pt: POINT::default(),
+        fNC: false.into(),
+        fWide: true.into(),
+    };
+    let mut data = vec![0; size_of::<DROPFILES>()];
     unsafe {
-        let memory = GlobalAlloc(GMEM_MOVEABLE, size)?;
+        data.as_mut_ptr()
+            .cast::<DROPFILES>()
+            .write_unaligned(header)
+    };
+    data.extend(list.into_iter().flat_map(u16::to_ne_bytes));
+    set_clipboard(CF_HDROP.0, &data)
+}
+
+pub fn copy_text(text: &str) -> io::Result<()> {
+    let text = text.encode_utf16().chain([0]);
+    let data: Vec<u8> = text.flat_map(u16::to_ne_bytes).collect();
+    set_clipboard(CF_UNICODETEXT.0, &data)
+}
+
+fn set_clipboard(format: u16, bytes: &[u8]) -> io::Result<()> {
+    unsafe {
+        let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;
         let data = GlobalLock(memory).cast::<u8>();
         if data.is_null() {
             let error = io::Error::last_os_error();
             let _ = GlobalFree(Some(memory));
             return Err(error);
         }
-        data.cast::<DROPFILES>().write_unaligned(DROPFILES {
-            pFiles: header as u32,
-            pt: POINT::default(),
-            fNC: false.into(),
-            fWide: true.into(),
-        });
-        std::ptr::copy_nonoverlapping(list.as_ptr().cast::<u8>(), data.add(header), list.len() * 2);
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
         // Reports an "error" once the lock count reaches zero, which is the expected outcome.
         let _ = GlobalUnlock(memory);
 
@@ -177,8 +192,8 @@ pub fn copy_to_clipboard(path: &Path) -> io::Result<()> {
             let _ = GlobalFree(Some(memory));
             return Err(e.into());
         }
-        let result = EmptyClipboard()
-            .and_then(|()| SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(memory.0))));
+        let result =
+            EmptyClipboard().and_then(|()| SetClipboardData(format.into(), Some(HANDLE(memory.0))));
         let _ = CloseClipboard();
         if let Err(e) = result {
             // The clipboard only takes ownership of the memory on success.

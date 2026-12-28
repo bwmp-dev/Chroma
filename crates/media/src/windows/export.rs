@@ -20,7 +20,7 @@ pub(super) fn encode(
     end: f64,
     video_bitrate: f64,
     audio_track: Option<u32>,
-    progress: &mut dyn FnMut(f32),
+    progress: &mut dyn FnMut(f32) -> Result<()>,
 ) -> Result<()> {
     let _com = ComScope::enter()?;
     let (reader, format) = video_reader(source)?;
@@ -149,7 +149,7 @@ pub(super) fn encode(
                 )
             })?;
             if is_video {
-                progress(((timestamp - start_hns) as f64 / (end_hns - start_hns) as f64) as f32);
+                progress(((timestamp - start_hns) as f64 / (end_hns - start_hns) as f64) as f32)?;
             }
         }
         writer.Finalize().context("finishing the file")?;

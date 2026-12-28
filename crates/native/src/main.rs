@@ -7,11 +7,14 @@ mod gnome;
 #[cfg(windows)]
 mod windows {
     mod card;
+    mod closing;
     mod details;
     mod dialogs;
     mod keys;
     mod library;
+    mod mixer;
     mod settings;
+    mod share;
     pub mod shell;
     mod surface;
     mod timeline;

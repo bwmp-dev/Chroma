@@ -493,6 +493,10 @@ impl Library {
         &self.dialogs
     }
 
+    pub fn dialogs_mut(&mut self) -> &mut Dialogs {
+        &mut self.dialogs
+    }
+
     fn columns(&self) -> usize {
         browse::columns(self.viewport.width, CARD_MIN_WIDTH, GAP)
     }

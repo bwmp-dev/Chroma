@@ -14,7 +14,7 @@ pub(super) fn encode(
     end: f64,
     video_bitrate: f64,
     audio_track: Option<u32>,
-    progress: &mut impl FnMut(f32),
+    progress: &mut impl FnMut(f32) -> Result<()>,
 ) -> Result<()> {
     let info = crate::trim::probe(source)?;
     let plan = plan(info.width, info.height, 60, video_bitrate);
@@ -81,7 +81,7 @@ pub(super) fn encode(
                 .strip_prefix("out_time_us=")
                 .and_then(|time| time.parse::<f64>().ok())
             {
-                progress((time / 1e6 / (end - start)).clamp(0.0, 1.0) as f32);
+                progress((time / 1e6 / (end - start)).clamp(0.0, 1.0) as f32)?;
             }
         }
         Ok(())

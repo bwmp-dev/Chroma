@@ -11,6 +11,8 @@ protocol.workspace = true
 [target.'cfg(windows)'.dependencies]
 anyhow.workspace = true
 media.workspace = true
+chroma-overlay = { path = "../overlay" }
+tempfile = "3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 windows-core = { version = "=0.101.0", default-features = false }
 windows-reactor = "=0.101.0"
@@ -23,6 +25,7 @@ features = [
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    "Win32_UI_WindowsAndMessaging",
 ]
 
 [target.'cfg(target_os = "linux")'.dependencies]
