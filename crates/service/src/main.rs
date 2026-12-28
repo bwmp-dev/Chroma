@@ -102,7 +102,7 @@ fn screenshots_only() -> anyhow::Result<()> {
     };
     let service = std::sync::Arc::new(chroma_core::Service {
         replay: None,
-        screenshots: Box::new(screenshots::Desktop::new()?),
+        screenshots: Box::new(screenshots::Desktop::new(|| {})?),
     });
     #[cfg(windows)]
     listener.serve(service);

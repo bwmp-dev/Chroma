@@ -5,6 +5,7 @@ mod app;
 mod capture;
 #[cfg(any(windows, target_os = "linux"))]
 mod detect;
+mod keep;
 #[cfg(any(windows, target_os = "linux"))]
 mod overlay;
 #[cfg(any(windows, target_os = "linux"))]

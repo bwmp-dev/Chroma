@@ -1091,6 +1091,7 @@ dependencies = [
  "arboard",
  "ashpd 0.13.13",
  "chroma-protocol",
+ "chrono",
  "dirs 6.0.0",
  "epaint_default_fonts",
  "image",
