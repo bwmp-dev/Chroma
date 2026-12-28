@@ -311,7 +311,10 @@ fn move_all(clips: &[Clip], folder: &Path, rename: Rename) -> Outcome {
 fn forget(path: &Path) -> io::Result<()> {
     clips::set_favorite(path, false)?;
     let name = path.file_name().unwrap_or_default();
-    match fs::remove_file(path.with_file_name(protocol::OWNED_DIR).join(name)) {
+    match fs::remove_file(
+        path.with_file_name(protocol::ownership::OWNED_DIR)
+            .join(name),
+    ) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
@@ -497,7 +500,10 @@ mod tests {
             let dir = library.path();
             for clip in &clips {
                 clips::set_favorite(&clip.path, true).unwrap();
-                write(&dir.join(protocol::OWNED_DIR).join(&clip.name), "receipt");
+                write(
+                    &dir.join(protocol::ownership::OWNED_DIR).join(&clip.name),
+                    "receipt",
+                );
             }
             let audio = protocol::muted_audio_path(&clips[0].path);
             write(&audio, "audio");
@@ -514,7 +520,7 @@ mod tests {
 
             assert!(!audio.exists());
             assert_eq!(files(dir), [".chroma-muted", ".chroma-owned", "c.mp4"]);
-            assert_eq!(files(&dir.join(protocol::OWNED_DIR)), ["c.mp4"]);
+            assert_eq!(files(&dir.join(protocol::ownership::OWNED_DIR)), ["c.mp4"]);
             let favorites = protocol::load_favorites(dir).unwrap();
             assert_eq!(favorites, ["c.mp4".to_string()].into());
         }

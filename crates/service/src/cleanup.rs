@@ -2,88 +2,20 @@
 
 use std::collections::HashSet;
 use std::fs;
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
-#[cfg(windows)]
-use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
-use protocol::OWNED_DIR;
+use protocol::ownership::{self, OWNED_DIR, linked, owned, regular_metadata};
 
 use crate::util::log;
 
 static CLEANUP_LOCK: Mutex<()> = Mutex::new(());
 
-fn linked(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    return metadata.file_attributes() & 0x400 != 0;
-    #[cfg(unix)]
-    metadata.file_type().is_symlink()
-}
-
-fn regular_metadata(path: &Path) -> Result<fs::Metadata> {
-    let metadata = fs::symlink_metadata(path)?;
-    anyhow::ensure!(
-        metadata.is_file() && !linked(&metadata),
-        "not a regular clip file"
-    );
-    Ok(metadata)
-}
-
-fn fingerprint(metadata: &fs::Metadata) -> (u64, u64, u64) {
-    #[cfg(unix)]
-    return (
-        metadata.len(),
-        metadata.ino(),
-        (metadata.mtime() as u64)
-            .wrapping_mul(1_000_000_000)
-            .wrapping_add(metadata.mtime_nsec() as u64),
-    );
-    #[cfg(windows)]
-    (
-        metadata.len(),
-        metadata.last_write_time(),
-        metadata.creation_time(),
-    )
-}
-
-fn ownership_dir(dir: &Path) -> Result<PathBuf> {
-    let path = dir.join(OWNED_DIR);
-    fs::create_dir_all(&path)?;
-    let metadata = fs::symlink_metadata(&path)?;
-    anyhow::ensure!(
-        metadata.is_dir() && !linked(&metadata),
-        "ownership folder must not be a link"
-    );
-    Ok(path)
-}
-
 pub fn register(path: &Path) -> Result<()> {
     let _guard = CLEANUP_LOCK.lock().unwrap();
-    let dir = path.parent().context("clip has no folder")?;
-    let marker = ownership_dir(dir)?.join(path.file_name().context("clip has no name")?);
-    let metadata = regular_metadata(path)?;
-    let mut file = fs::File::options()
-        .write(true)
-        .create_new(true)
-        .open(marker)?;
-    serde_json::to_writer(&mut file, &fingerprint(&metadata))?;
-    Ok(())
-}
-
-fn owned(path: &Path, markers: &Path, metadata: &fs::Metadata) -> bool {
-    let Some(name) = path.file_name() else {
-        return false;
-    };
-    let marker = markers.join(name);
-    regular_metadata(&marker).is_ok()
-        && fs::read(marker)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<(u64, u64, u64)>(&bytes).ok())
-            .is_some_and(|saved| saved == fingerprint(metadata))
+    Ok(ownership::register(path)?)
 }
 
 struct ClipFile {
@@ -118,7 +50,7 @@ pub fn run(dir: &Path, max_gb: Option<u32>, max_days: Option<u32>) -> Result<Vec
         let path = entry.path();
         if !path
             .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+            .is_some_and(|e| e.eq_ignore_ascii_case("mp4") || e.eq_ignore_ascii_case("png"))
         {
             continue;
         }
@@ -237,6 +169,28 @@ mod tests {
         assert!(backup.exists());
         fs::write(dir.join(".chroma-favorites.json"), b"invalid JSON").unwrap();
         assert!(run(&dir, Some(0), None).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cleanup_treats_kept_screenshots_like_clips_and_leaves_other_pictures() {
+        let dir = std::env::temp_dir().join(format!("chroma-cleanup-png-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        for name in ["kept.png", "favorite.png", "edited.png", "imported.png"] {
+            fs::write(dir.join(name), b"picture").unwrap();
+        }
+        for name in ["kept.png", "favorite.png", "edited.png"] {
+            register(&dir.join(name)).unwrap();
+        }
+        fs::write(dir.join("edited.png"), b"changed outside Chroma").unwrap();
+        protocol::update_favorites(&dir, |favorites| {
+            favorites.insert("favorite.png".into());
+        })
+        .unwrap();
+        assert_eq!(run(&dir, Some(0), None).unwrap(), [dir.join("kept.png")]);
+        for name in ["favorite.png", "edited.png", "imported.png"] {
+            assert!(dir.join(name).exists());
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

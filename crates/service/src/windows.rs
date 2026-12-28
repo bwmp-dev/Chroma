@@ -93,7 +93,10 @@ fn run() -> Result<()> {
                 Ok(())
             }),
         })),
-        screenshots: Box::new(screenshots::Desktop::new()?),
+        screenshots: Box::new(screenshots::Desktop::new({
+            let engine = engine.clone();
+            move || engine.clean_up_async()
+        })?),
     });
     let modes = service.screenshots.modes();
     let mut shortcuts = register_shortcuts(&engine, modes);

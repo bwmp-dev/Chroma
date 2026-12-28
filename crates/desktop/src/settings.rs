@@ -394,6 +394,7 @@ pub struct SettingsPanel {
     separate_audio_tracks: bool,
     notify_on_save: bool,
     sound_on_save: bool,
+    keep_screenshots: bool,
     voice_clip: bool,
     cleanup_size: bool,
     cleanup_age: bool,
@@ -440,6 +441,7 @@ impl SettingsPanel {
                 panel.load(config, warning, window, cx);
                 if first_run {
                     panel.open_setup();
+                    panel.keep_screenshots = true;
                     cx.emit(SettingsEvent::FirstRun);
                 }
             })
@@ -572,6 +574,7 @@ impl SettingsPanel {
             separate_audio_tracks: false,
             notify_on_save: true,
             sound_on_save: true,
+            keep_screenshots: false,
             voice_clip: false,
             cleanup_size: false,
             cleanup_age: false,
@@ -1071,6 +1074,7 @@ impl SettingsPanel {
         self.separate_audio_tracks = config.separate_audio_tracks;
         self.notify_on_save = config.notify_on_save;
         self.sound_on_save = config.sound_on_save;
+        self.keep_screenshots = config.keep_screenshots;
         self.voice_clip = config.voice_clip;
         self.cleanup_size = config.cleanup_max_gb.is_some();
         self.cleanup_age = config.cleanup_max_days.is_some();
@@ -1209,6 +1213,7 @@ impl SettingsPanel {
             voice_device: self.voice_device.clone(),
             notify_on_save: self.notify_on_save,
             sound_on_save: self.sound_on_save,
+            keep_screenshots: self.keep_screenshots,
             cleanup_max_gb: if self.cleanup_size {
                 Some(number(&self.cleanup_gb, "Folder size limit")?)
             } else {
@@ -1893,6 +1898,19 @@ impl SettingsPanel {
             )
             .into_any_element(),
             self.row(
+                "Keep screenshots",
+                Some("Also saves copied and uploaded screenshots to your clips folder.".into()),
+                self.switch(
+                    "keep-screenshots",
+                    "Keep screenshots",
+                    self.keep_screenshots,
+                    |s, v| s.keep_screenshots = v,
+                    cx,
+                ),
+                cx,
+            )
+            .into_any_element(),
+            self.row(
                 "Clips folder",
                 None,
                 h_flex().gap_2().child(div().w(px(if compact{238.}else{315.})).child(Input::new(&self.clips_dir).disabled(loading)))
@@ -1903,7 +1921,7 @@ impl SettingsPanel {
             .into_any_element(),
             self.row(
                 "Limit folder size",
-                Some("Deletes the oldest clips once the folder is bigger than this.".into()),
+                Some("Deletes the oldest clips and screenshots once the folder is bigger than this.".into()),
                 h_flex()
                     .gap_3()
                     .when_some(self.base.as_ref().filter(|base|base.cleanup_max_gb.is_some()!=self.cleanup_size),|el,base|el.child(div().text_xs().text_color(cx.theme().muted_foreground).child(if base.cleanup_max_gb.is_some(){"Was on"}else{"Was off"})))
@@ -1922,7 +1940,7 @@ impl SettingsPanel {
             .into_any_element(),
             self.row(
                 "Delete old clips",
-                Some("Deletes clips older than this many days.".into()),
+                Some("Deletes clips and screenshots older than this many days.".into()),
                 h_flex()
                     .gap_3()
                     .when_some(self.base.as_ref().filter(|base|base.cleanup_max_days.is_some()!=self.cleanup_age),|el,base|el.child(div().text_xs().text_color(cx.theme().muted_foreground).child(if base.cleanup_max_days.is_some(){"Was on"}else{"Was off"})))
@@ -1943,7 +1961,7 @@ impl SettingsPanel {
                 .pt_3()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
-                .child("Cleanup permanently removes only unchanged clips saved by Chroma. Favorites and recordings to a file are always kept.")
+                .child("Cleanup permanently removes only unchanged clips and screenshots saved by Chroma. Favorites and recordings to a file are always kept.")
                 .into_any_element(),
         ]
     }

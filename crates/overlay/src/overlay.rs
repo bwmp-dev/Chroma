@@ -1,4 +1,4 @@
-mod paint;
+pub(crate) mod paint;
 use chroma_overlay::raster;
 mod toolbar;
 
@@ -27,6 +27,8 @@ pub enum Action {
     Continue,
     Cancel,
     Finish(Destination),
+    #[cfg(windows)]
+    CopyText,
 }
 
 pub struct Overlay {
@@ -337,6 +339,8 @@ impl Overlay {
                 }
                 self.destination = destination;
             }
+            #[cfg(windows)]
+            Button::CopyText => return Action::CopyText,
         }
         Action::Continue
     }
@@ -381,6 +385,8 @@ impl Overlay {
             Key::Character("u" | "U") if self.modifiers.control_key() => {
                 Button::Export(Destination::Upload)
             }
+            #[cfg(windows)]
+            Key::Character("t" | "T") if self.modifiers.control_key() => Button::CopyText,
             Key::Named(NamedKey::Backspace) | Key::Character("z" | "Z") => Button::Undo,
             Key::Character("v" | "V") => Button::Tool(Tool::Move),
             Key::Character("p" | "P") => Button::Tool(Tool::Pen),

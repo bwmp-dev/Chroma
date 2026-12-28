@@ -20,6 +20,7 @@ use std::thread;
 #[cfg(any(windows, unix))]
 use std::time::Duration;
 
+pub mod ownership;
 mod screenshot;
 pub use screenshot::*;
 
@@ -77,6 +78,9 @@ pub struct Config {
     pub voice_device: Option<String>,
     pub notify_on_save: bool,
     pub sound_on_save: bool,
+    /// Also write copied and uploaded screenshots to `clips_dir`. Off until setup or Settings
+    /// turns it on, because screenshots otherwise never reach the disk.
+    pub keep_screenshots: bool,
     /// Delete the oldest clips that aren't favorites once the folder passes this size, in GB.
     pub cleanup_max_gb: Option<u32>,
     /// Delete clips that aren't favorites once they are older than this many days.
@@ -256,6 +260,16 @@ fn screenshots_only_is_opt_in_and_preserves_recording_preferences() {
 }
 
 #[test]
+fn keeping_screenshots_is_off_until_chosen() {
+    assert!(!Config::default().keep_screenshots);
+    let mut config: Config = serde_json::from_str(r#"{"fps":30}"#).unwrap();
+    assert!(!config.keep_screenshots);
+    config.keep_screenshots = true;
+    let saved = serde_json::to_string(&config).unwrap();
+    assert_eq!(serde_json::from_str::<Config>(&saved).unwrap(), config);
+}
+
+#[test]
 fn screenshot_keys_default_and_can_be_reassigned_without_alias_collisions() {
     let mut c: Config = serde_json::from_str(r#"{"hotkey":"Alt+F10"}"#).unwrap();
     assert_eq!(c.screenshot_hotkeys[1], "Ctrl+PrintScreen");
@@ -302,6 +316,7 @@ impl Default for Config {
             voice_device: None,
             notify_on_save: true,
             sound_on_save: true,
+            keep_screenshots: false,
             cleanup_max_gb: None,
             cleanup_max_days: None,
             clips_dir: default_clips_dir(),
@@ -705,10 +720,6 @@ fn save_favorites(dir: &Path, favorites: &HashSet<String>) -> io::Result<()> {
 }
 
 const MUTED_AUDIO_DIR: &str = ".chroma-muted";
-
-/// Where a clips folder keeps a receipt for each clip that automatic cleanup may delete, under the
-/// clip's name.
-pub const OWNED_DIR: &str = ".chroma-owned";
 
 /// Where a clip's original audio tracks are kept while some are muted (removed from the clip
 /// file), so they can be put back. It travels with the clip on renames and deletes.

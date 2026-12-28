@@ -365,7 +365,7 @@ impl Engine {
     /// Applies the folder size and age limits off the calling thread.
     pub fn clean_up_async(&self) {
         let config = self.config();
-        if config.screenshots_only
+        if (config.screenshots_only && !config.keep_screenshots)
             || (config.cleanup_max_gb.is_none() && config.cleanup_max_days.is_none())
         {
             return;
@@ -440,6 +440,7 @@ impl Engine {
             voice_device: state.config.voice_device.clone(),
             notify_on_save: state.config.notify_on_save,
             sound_on_save: state.config.sound_on_save,
+            keep_screenshots: state.config.keep_screenshots,
             cleanup_max_gb: state.config.cleanup_max_gb,
             cleanup_max_days: state.config.cleanup_max_days,
             ..config.clone()

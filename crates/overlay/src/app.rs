@@ -16,7 +16,11 @@ pub enum Destination {
     Upload,
 }
 
-type Upload = Result<String, (anyhow::Error, image::RgbaImage)>;
+pub enum Event {
+    Uploaded(Result<String>, image::RgbaImage),
+    #[cfg(windows)]
+    TextRead(Result<Option<String>>),
+}
 
 pub fn show_error(error: &anyhow::Error) {
     eprintln!("{NAME} — {error:#}");
@@ -58,7 +62,7 @@ pub fn run() -> Result<()> {
         Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
         Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
     }
-    let mut builder = EventLoop::<Upload>::with_user_event();
+    let mut builder = EventLoop::<Event>::with_user_event();
     #[cfg(target_os = "macos")]
     {
         use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
@@ -72,7 +76,7 @@ pub fn run() -> Result<()> {
         #[cfg(any(windows, target_os = "linux"))]
         overlay: None,
         clipboard: None,
-        uploading: false,
+        working: false,
         failure: None,
     };
     event_loop.run_app(&mut app)?;
@@ -83,13 +87,13 @@ pub fn run() -> Result<()> {
 }
 
 struct App {
-    proxy: EventLoopProxy<Upload>,
+    proxy: EventLoopProxy<Event>,
     initial: Option<(Destination, Mode)>,
     lock: Option<std::fs::File>,
     #[cfg(any(windows, target_os = "linux"))]
     overlay: Option<crate::overlay::Overlay>,
     clipboard: Option<arboard::Clipboard>,
-    uploading: bool,
+    working: bool,
     failure: Option<anyhow::Error>,
 }
 
@@ -123,7 +127,7 @@ impl App {
     }
 
     fn complete(&mut self, event_loop: &ActiveEventLoop, result: Result<()>) {
-        if !self.uploading {
+        if !self.working {
             self.failure = result.err();
             event_loop.exit();
         }
@@ -168,34 +172,61 @@ impl App {
         std::thread::Builder::new()
             .name("screenshot-upload".into())
             .spawn(move || {
-                let result = crate::upload::send(&image).map_err(|error| (error, image));
-                let _ = proxy.send_event(result);
+                let result = crate::upload::send(&image);
+                let _ = proxy.send_event(Event::Uploaded(result, image));
             })
             .context("Could not start screenshot upload.")?;
-        self.uploading = true;
+        self.working = true;
         Ok(())
     }
 
-    fn uploaded(&mut self, result: Upload) -> Result<()> {
-        self.uploading = false;
+    #[cfg(windows)]
+    fn begin_text(&mut self, image: image::RgbaImage) -> Result<()> {
+        drop(self.lock.take());
+        let proxy = self.proxy.clone();
+        std::thread::Builder::new()
+            .name("screenshot-text".into())
+            .spawn(move || {
+                let _ = proxy.send_event(Event::TextRead(crate::text::read(&image)));
+            })
+            .context("Could not start reading text.")?;
+        self.working = true;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn text_read(&mut self, result: Result<Option<String>>) -> Result<()> {
+        if let Some(text) = result? {
+            return self.copy_text(text).context("Could not copy the text.");
+        }
+        rfd::MessageDialog::new()
+            .set_title("Chroma — Copy text")
+            .set_description(
+                "No text was found in the selected area. Your clipboard hasn't changed.",
+            )
+            .show();
+        Ok(())
+    }
+
+    fn copy_text(&mut self, text: String) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use arboard::SetExtLinux;
+            self.clipboard()?.set().wait().text(text)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.clipboard()?.set_text(text)?;
+        Ok(())
+    }
+
+    fn uploaded(&mut self, result: Result<String>, image: image::RgbaImage) -> Result<()> {
         match result {
             Ok(link) => {
                 drop(self.lock.take());
-                #[cfg(target_os = "linux")]
-                {
-                    use arboard::SetExtLinux;
-                    self.clipboard()?
-                        .set()
-                        .wait()
-                        .text(link)
-                        .context("Could not copy the share link.")
-                }
-                #[cfg(not(target_os = "linux"))]
-                self.clipboard()?
-                    .set_text(link)
+                crate::keep::alongside(&image, || self.copy_text(link))
                     .context("Could not copy the share link.")
             }
-            Err((error, image)) => {
+            Err(error) => {
                 use rfd::{MessageButtons, MessageDialog, MessageDialogResult};
                 let reply = MessageDialog::new()
                     .set_title("Chroma — Upload")
@@ -224,15 +255,15 @@ impl App {
         #[cfg(target_os = "macos")]
         unreachable!("macOS copies through its native screenshot picker");
         #[cfg(any(windows, target_os = "linux"))]
-        self.copy_image(image)
+        crate::keep::alongside(&image, || self.copy_image(&image))
     }
 
     #[cfg(any(windows, target_os = "linux"))]
-    fn copy_image(&mut self, image: image::RgbaImage) -> Result<()> {
+    fn copy_image(&mut self, image: &image::RgbaImage) -> Result<()> {
         let data = arboard::ImageData {
             width: image.width() as usize,
             height: image.height() as usize,
-            bytes: image.into_raw().into(),
+            bytes: image.as_raw().into(),
         };
         #[cfg(target_os = "linux")]
         {
@@ -252,15 +283,20 @@ impl App {
     }
 }
 
-impl ApplicationHandler<Upload> for App {
+impl ApplicationHandler<Event> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if let Some((destination, mode)) = self.initial.take() {
             self.start(event_loop, destination, mode);
         }
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Upload) {
-        let result = self.uploaded(event);
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
+        self.working = false;
+        let result = match event {
+            Event::Uploaded(result, image) => self.uploaded(result, image),
+            #[cfg(windows)]
+            Event::TextRead(result) => self.text_read(result),
+        };
         self.complete(event_loop, result);
     }
 
@@ -280,13 +316,19 @@ impl ApplicationHandler<Upload> for App {
         }
         let overlay = self.overlay.take().unwrap();
         overlay.hide();
-        let result = action.and_then(|action| {
-            if let Action::Finish(destination) = action {
+        let result = action.and_then(|action| match action {
+            Action::Finish(destination) => {
                 let image = overlay.output()?;
                 drop(overlay);
-                self.export(destination, image)?;
+                self.export(destination, image)
             }
-            Ok(())
+            #[cfg(windows)]
+            Action::CopyText => {
+                let image = overlay.output()?;
+                drop(overlay);
+                self.begin_text(image)
+            }
+            Action::Continue | Action::Cancel => Ok(()),
         });
         self.complete(event_loop, result);
     }

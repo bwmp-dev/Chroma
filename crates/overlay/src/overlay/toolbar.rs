@@ -9,6 +9,8 @@ pub enum Button {
     Color,
     Undo,
     Export(Destination),
+    #[cfg(windows)]
+    CopyText,
     Cancel,
 }
 
@@ -16,7 +18,7 @@ use Button::{Cancel, Color, Export, Undo};
 use Destination::{Copy, Save, Upload};
 use Tool::{Arrow, Box, Ellipse, Highlight, Line, Move, Pen, Redact, Step, Text};
 
-const BUTTONS: [Button; 16] = [
+const BUTTONS: [Button; 16 + cfg!(windows) as usize] = [
     Button::Tool(Move),
     Button::Tool(Pen),
     Button::Tool(Line),
@@ -32,6 +34,8 @@ const BUTTONS: [Button; 16] = [
     Export(Copy),
     Export(Save),
     Export(Upload),
+    #[cfg(windows)]
+    Button::CopyText,
     Cancel,
 ];
 
@@ -54,12 +58,21 @@ impl Button {
             Export(Copy) => "Copy    Ctrl+C",
             Export(Save) => "Save PNG    Ctrl+S",
             Export(Upload) => "Upload to twink.forsale    Ctrl+U",
+            #[cfg(windows)]
+            Self::CopyText => "Copy text    Ctrl+T",
             Cancel => "Cancel    Esc",
         }
     }
 
     // Order in the Lucide icon strip, excluding the live color swatch.
     pub fn icon(self) -> Option<usize> {
+        #[cfg(windows)]
+        match self {
+            // The last icon, so the others keep their place where this button is missing.
+            Self::CopyText => return Some(BUTTONS.len() - 2),
+            Cancel => return Some(BUTTONS.len() - 3),
+            _ => {}
+        }
         BUTTONS
             .iter()
             .filter(|button| **button != Color)
@@ -180,9 +193,11 @@ mod tests {
     #[test]
     fn every_button_but_the_color_has_its_icon() {
         let strip = image::load_from_memory(include_bytes!("../../assets/tools.png")).unwrap();
-        let icons: Vec<_> = BUTTONS.into_iter().filter_map(Button::icon).collect();
+        let mut icons: Vec<_> = BUTTONS.into_iter().filter_map(Button::icon).collect();
+        icons.sort();
         let tiles = (strip.width() / strip.height()) as usize;
-        assert_eq!(icons, (0..tiles).collect::<Vec<_>>());
+        let used = tiles - cfg!(not(windows)) as usize;
+        assert_eq!(icons, (0..used).collect::<Vec<_>>());
         assert_eq!(Color.icon(), None);
     }
 }

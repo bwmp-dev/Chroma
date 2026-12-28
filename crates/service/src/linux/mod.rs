@@ -89,7 +89,10 @@ fn run() -> Result<()> {
                 Ok(())
             }),
         })),
-        screenshots: Box::new(screenshots::Desktop::new()?),
+        screenshots: Box::new(screenshots::Desktop::new({
+            let engine = engine.clone();
+            move || engine.clean_up_async()
+        })?),
     });
     let server = {
         let (service, stop) = (service.clone(), stop.clone());

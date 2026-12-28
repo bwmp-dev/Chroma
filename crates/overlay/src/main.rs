@@ -5,8 +5,11 @@ mod app;
 mod capture;
 #[cfg(any(windows, target_os = "linux"))]
 mod detect;
+mod keep;
 #[cfg(any(windows, target_os = "linux"))]
 mod overlay;
+#[cfg(windows)]
+mod text;
 #[cfg(any(windows, target_os = "linux"))]
 use chroma_overlay::selection;
 use chroma_overlay::upload;
