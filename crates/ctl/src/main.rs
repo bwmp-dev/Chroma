@@ -1,0 +1,49 @@
+use anyhow::{Context, Result, bail, ensure};
+use protocol::{Mode, Request, Response, Screenshot};
+use std::io::{self, IsTerminal};
+
+const HELP: &str = "chroma-ctl capabilities | status | clip | screenshot [region|active|controls] [--save] | frame | request
+Connects to the running chroma-service. Commands print one JSON reply.
+request reads one UTF-8 JSON line from stdin, for example \"GetConfig\" or {\"Screenshot\":{\"mode\":\"region\"}}.
+frame writes a JSON Frame header, a newline, then width × height × 4 bytes of top-down BGRX8.";
+
+fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let request = match args.first().map(String::as_str) {
+        None | Some("-h" | "--help") => {
+            println!("{HELP}");
+            return Ok(());
+        }
+        Some("capabilities") if args.len() == 1 => Request::Capabilities,
+        Some("status") if args.len() == 1 => Request::Status,
+        Some("clip") if args.len() == 1 => Request::SaveClip,
+        Some("frame") if args.len() == 1 => Request::DesktopFrame,
+        Some("request") if args.len() == 1 => protocol::read_message(&mut io::stdin().lock())?
+            .context("expected a JSON request on stdin")?,
+        Some("screenshot") => {
+            let save = args.last().is_some_and(|a| a == "--save");
+            let mode = match &args[1..args.len() - usize::from(save)] {
+                [] => Mode::Region,
+                [mode] => match mode.as_str() {
+                    "region" => Mode::Region,
+                    "controls" => Mode::Controls,
+                    "active" => Mode::Active,
+                    _ => bail!("{HELP}"),
+                },
+                _ => bail!("{HELP}"),
+            };
+            Request::Screenshot(Screenshot { mode, save })
+        }
+        _ => bail!("{HELP}"),
+    };
+    ensure!(
+        !matches!(request, Request::DesktopFrame) || !io::stdout().is_terminal(),
+        "Redirect the binary frame output to a file or pipe"
+    );
+    let response = protocol::send(&request).context("Could not reach chroma-service")?;
+    protocol::write_response(&mut io::stdout().lock(), &response)?;
+    if matches!(response, Response::Error(_)) {
+        std::process::exit(1);
+    }
+    Ok(())
+}

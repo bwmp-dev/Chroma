@@ -1,0 +1,97 @@
+[package]
+name = "chroma-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["tray"]
+tray = ["dep:tray-icon"]
+
+[[bin]]
+name = "chroma-service"
+path = "src/main.rs"
+
+[dependencies]
+protocol.workspace = true
+games.workspace = true
+chroma-core = { path = "../core" }
+serde_json.workspace = true
+anyhow.workspace = true
+[target.'cfg(any(windows, target_os="linux"))'.dependencies]
+media.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"] }
+bytes = "1"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.61"
+features = [
+    "Data_Xml_Dom",
+    "Foundation",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_MediaFoundation",
+    "Win32_Media_Multimedia",
+    "Win32_Media_Speech",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_Ole",
+    "Win32_System_Performance",
+    "Win32_System_Pipes",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "UI_Notifications",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
+
+[target.'cfg(windows)'.dependencies]
+tempfile = "3"
+windows-core = "0.61"
+windows-sys = { version = "0.61", features = ["Win32_System_LibraryLoader","Win32_Graphics_Gdi","Win32_UI_WindowsAndMessaging","Win32_UI_HiDpi"] }
+tray-icon = { version = "0.27", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tray-icon = { version = "0.27", optional = true, default-features = false, features = ["ksni"] }
+ashpd = { version = "0.12", default-features = false, features = ["async-std"] }
+futures-lite = "2"
+gstreamer.workspace = true
+gstreamer-app.workspace = true
+gstreamer-video.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+x11rb = { version = "0.13", features = ["randr"] }
+global-hotkey = "0.7"
+async-io = "2"
+libloading = "0.8"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

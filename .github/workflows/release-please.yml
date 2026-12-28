@@ -1,0 +1,146 @@
+name: Release Please
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-please-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    outputs:
+      created: ${{ steps.release.outputs.release_created }}
+      tag: ${{ steps.release.outputs.tag_name }}
+      sha: ${{ steps.release.outputs.sha }}
+    steps:
+      - id: release
+        uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+
+  build:
+    needs: release
+    if: needs.release.outputs.created == 'true'
+    runs-on: windows-2025
+    permissions:
+      contents: read
+    outputs:
+      binaries: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.sha }}
+          persist-credentials: false
+      - name: Check the release version and build Windows binaries
+        shell: pwsh
+        env:
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          $version = (Get-Content .release-please-manifest.json -Raw | ConvertFrom-Json).'.'
+          if ($env:TAG -cne "v$version" -or $version -notmatch '^\d+\.\d+\.\d+$') { throw 'Unexpected release tag.' }
+          $workspace = cargo metadata --locked --format-version 1 --no-deps | ConvertFrom-Json
+          if ($LASTEXITCODE -or !$workspace.packages -or ($workspace.packages | Where-Object version -ne $version)) {
+            throw 'The manifest and workspace versions must match.'
+          }
+          cargo build --release --locked --workspace --bins
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-binaries
+          path: |
+            target/release/chroma.exe
+            target/release/chroma-ctl.exe
+            target/release/chroma-service.exe
+            target/release/chroma-overlay.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  sign-binaries:
+    needs: build
+    permissions:
+      id-token: write
+    uses: bwmp-dev/.github/.github/workflows/sign-windows.yml@9f59b11c9328657b7c2c44cd8968a10125b725b1
+    with:
+      artifact-id: ${{ needs.build.outputs.binaries }}
+
+  package:
+    needs: [release, sign-binaries]
+    runs-on: windows-2025
+    permissions:
+      contents: read
+    outputs:
+      installer: ${{ steps.installer.outputs.artifact-id }}
+      portable: ${{ steps.portable.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign-binaries.outputs.artifact-id }}
+          merge-multiple: true
+          path: payload
+      - name: Package signed binaries
+        shell: pwsh
+        env:
+          DOTNET_ROLL_FORWARD: Major
+        run: |
+          Copy-Item -LiteralPath assets/chroma.png -Destination payload
+          $version = (Get-Content .release-please-manifest.json -Raw | ConvertFrom-Json).'.'
+          ./installer/package.ps1 -Directory (Resolve-Path payload).Path -Version $version
+      - id: installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-installer
+          path: payload/*.msi
+          if-no-files-found: error
+          retention-days: 1
+      - id: portable
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-portable
+          path: payload/*.zip
+          if-no-files-found: error
+          retention-days: 1
+
+  sign-installer:
+    needs: package
+    permissions:
+      id-token: write
+    uses: bwmp-dev/.github/.github/workflows/sign-windows.yml@9f59b11c9328657b7c2c44cd8968a10125b725b1
+    with:
+      artifact-id: ${{ needs.package.outputs.installer }}
+
+  attach:
+    needs: [release, package, sign-installer]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign-installer.outputs.artifact-id }},${{ needs.package.outputs.portable }}
+          merge-multiple: true
+          path: dist
+      - name: Attach signed Windows packages to the draft
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+          name="Chroma-${TAG#v}-windows-x64"
+          sha256sum "$name.msi" "$name.zip" > "$name.sha256"
+          gh release upload "$TAG" "$name.msi" "$name.zip" "$name.sha256"

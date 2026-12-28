@@ -1,0 +1,50 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Chroma" Manufacturer="Chroma" Version="$(Version)"
+           UpgradeCode="EF7EB04C-8291-4B81-8D85-0FA5FD583563" Scope="perUser" Compressed="yes">
+    <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of Chroma is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="ChromaIcon" SourceFile="$(sys.SOURCEFILEDIR)..\assets\chroma.ico" />
+    <Property Id="ARPPRODUCTICON" Value="ChromaIcon" />
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Chroma" />
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <Component Id="Manager" Guid="982ECCE2-331F-410C-84F8-7886CF90B57E">
+        <File Id="ManagerExe" Source="$(BinDir)\chroma.exe" />
+        <RegistryValue Root="HKCU" Key="Software\Chroma\Installer" Name="Manager" Type="integer" Value="1" KeyPath="yes" />
+        <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+        <RemoveFolder Id="RemoveProgramsFolder" Directory="ProgramsFolder" On="uninstall" />
+      </Component>
+      <Component Id="Recorder" Guid="F02C607F-87B6-4EC9-8CB2-02B4425CE6CF">
+        <File Id="RecorderExe" Source="$(BinDir)\chroma-service.exe" />
+        <File Id="NotificationIcon" Source="$(BinDir)\chroma.png" />
+        <RegistryValue Root="HKCU" Key="Software\Chroma\Installer" Name="Recorder" Type="integer" Value="1" KeyPath="yes" />
+        <RemoveRegistryKey Root="HKCU" Key="Software\Classes\AppUserModelId\Chroma.Recorder" Action="removeOnUninstall" />
+      </Component>
+      <Component Id="Overlay" Guid="09957AF1-3BD8-4AE2-9930-67C48879C446">
+        <File Id="OverlayExe" Source="$(BinDir)\chroma-overlay.exe" />
+        <RegistryValue Root="HKCU" Key="Software\Chroma\Installer" Name="Overlay" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="CommandLine" Guid="6DA32CF0-0AB9-46A7-B668-AEEDCD5AC1A3">
+        <File Id="ClientExe" Source="$(BinDir)\chroma-ctl.exe" />
+        <RegistryValue Root="HKCU" Key="Software\Chroma\Installer" Name="CommandLine" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Component Id="StartMenuShortcut" Directory="ProgramMenuFolder" Guid="BDCD68D4-09E0-471C-816D-AB5188E44CE1">
+      <Shortcut Id="ChromaShortcut" Name="Chroma" Description="Browse, edit and share clips and screenshots"
+                Target="[INSTALLFOLDER]chroma.exe" WorkingDirectory="INSTALLFOLDER" Icon="ChromaIcon" />
+      <RegistryValue Root="HKCU" Key="Software\Chroma\Installer" Name="Shortcut" Type="integer" Value="1" KeyPath="yes" />
+      <RemoveRegistryKey Root="HKCU" Key="Software\Chroma\Installer" Action="removeOnUninstall" />
+    </Component>
+
+    <Feature Id="Main">
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+  </Package>
+</Wix>
