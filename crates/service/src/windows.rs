@@ -21,8 +21,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_NOREPEAT, RegisterHotKey, 
 #[cfg(feature = "tray")]
 use windows::Win32::UI::WindowsAndMessaging::PostQuitMessage;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, MB_ICONERROR, MB_ICONHAND, MB_OK, MSG, MessageBoxW,
-    PostThreadMessageW, TranslateMessage, WM_HOTKEY, WM_TIMER,
+    DispatchMessageW, GetMessageW, MB_ICONERROR, MB_ICONHAND, MSG, MessageBoxW, PostThreadMessageW,
+    TranslateMessage, WM_HOTKEY, WM_TIMER,
 };
 use windows::core::HSTRING;
 
@@ -32,8 +32,14 @@ use crate::hotkey::Hotkey;
 use crate::util::log;
 use crate::{ipc, notify, voice};
 
-const HOTKEY_ID: i32 = 1;
-const SCREEN_IDS: [i32; 3] = [2, 3, 4];
+/// What a registered shortcut does; its ID is its position, counted from one.
+#[derive(Clone, Copy)]
+enum Shortcut {
+    Save(Option<u32>),
+    Record,
+    Screenshot(Mode),
+}
+
 /// Saying a phrase twice in a row ("clip that, clip that") should save one clip.
 const VOICE_COOLDOWN: Duration = Duration::from_secs(3);
 
@@ -90,7 +96,7 @@ fn run() -> Result<()> {
         screenshots: Box::new(screenshots::Desktop::new()?),
     });
     let modes = service.screenshots.modes();
-    register_shortcuts(&engine, modes);
+    let mut shortcuts = register_shortcuts(&engine, modes);
     {
         let service = service.clone();
         thread::Builder::new()
@@ -99,7 +105,7 @@ fn run() -> Result<()> {
     }
 
     #[cfg(feature = "tray")]
-    let tray = match Tray::new(service.screenshots.modes()) {
+    let mut tray = match Tray::new(service.screenshots.modes()) {
         Ok(tray) => Some(tray),
         Err(error) => {
             log(&format!("tray unavailable: {error:#}"));
@@ -107,7 +113,7 @@ fn run() -> Result<()> {
         }
     };
     #[cfg(feature = "tray")]
-    if let Some(tray) = &tray {
+    if let Some(tray) = &mut tray {
         tray.update(&engine);
     }
     let mut recovery = recovery::Recovery::new()
@@ -120,18 +126,19 @@ fn run() -> Result<()> {
             WM_TIMER
                 if recovery
                     .as_mut()
-                    .is_some_and(|watch| watch.tick(msg.hwnd.0, &engine)) => {}
-            WM_HOTKEY if msg.wParam.0 == HOTKEY_ID as usize => {
-                save_clip_async(engine.clone(), None)
-            }
-            WM_HOTKEY => {
-                if let Some(index) = SCREEN_IDS
-                    .iter()
-                    .position(|id| *id as usize == msg.wParam.0)
-                {
-                    screenshots::take(&service, protocol::SCREENSHOT_MODES[index], false);
+                    .is_some_and(|watch| watch.tick(msg.hwnd.0, &engine)) =>
+            {
+                #[cfg(feature = "tray")]
+                if let Some(tray) = &mut tray {
+                    tray.update(&engine);
                 }
             }
+            WM_HOTKEY => match msg.wParam.0.checked_sub(1).and_then(|i| shortcuts.get(i)) {
+                Some(Shortcut::Save(seconds)) => save_clip_async(engine.clone(), *seconds),
+                Some(Shortcut::Record) => toggle_recording_async(engine.clone()),
+                Some(Shortcut::Screenshot(mode)) => screenshots::take(&service, *mode, false),
+                None => {}
+            },
             voice::WM_VOICE_CLIP => {
                 if last_voice_clip.is_none_or(|at| at.elapsed() >= VOICE_COOLDOWN) {
                     last_voice_clip = Some(Instant::now());
@@ -140,11 +147,10 @@ fn run() -> Result<()> {
                 }
             }
             ipc::WM_CONFIG_CHANGED => {
-                unsafe { UnregisterHotKey(None, HOTKEY_ID).ok() };
-                for id in SCREEN_IDS {
+                for (id, _) in (1..).zip(&shortcuts) {
                     unsafe { UnregisterHotKey(None, id).ok() };
                 }
-                register_shortcuts(&engine, modes);
+                shortcuts = register_shortcuts(&engine, modes);
                 if engine.replay_enabled()
                     && engine.config().notify_on_save
                     && let Err(e) = notify::register()
@@ -152,7 +158,7 @@ fn run() -> Result<()> {
                     log(&format!("notifications unavailable: {e:#}"));
                 }
                 #[cfg(feature = "tray")]
-                if let Some(tray) = &tray {
+                if let Some(tray) = &mut tray {
                     tray.update(&engine);
                 }
             }
@@ -167,6 +173,8 @@ fn run() -> Result<()> {
             while let Ok(event) = MenuEvent::receiver().try_recv() {
                 if event.id == tray.save.id() {
                     save_clip_async(engine.clone(), None);
+                } else if event.id == tray.record.id() {
+                    toggle_recording_async(engine.clone());
                 } else if let Some(shot) = tray.screenshot(&event.id) {
                     screenshots::take(&service, shot.mode, shot.save);
                 } else if event.id == tray.open.id() {
@@ -193,29 +201,38 @@ fn run() -> Result<()> {
     Ok(())
 }
 
-fn register_shortcuts(engine: &Engine, modes: &[Mode]) {
+fn register_shortcuts(engine: &Engine, modes: &[Mode]) -> Vec<Shortcut> {
+    let config = engine.config();
+    let mut keys: Vec<(&String, Shortcut)> = protocol::SCREENSHOT_MODES
+        .into_iter()
+        .zip(&config.screenshot_hotkeys)
+        .filter(|(mode, _)| modes.contains(mode))
+        .map(|(mode, key)| (key, Shortcut::Screenshot(mode)))
+        .collect();
+    if !config.screenshots_only {
+        keys.push((&config.hotkey, Shortcut::Save(None)));
+        keys.extend(
+            config
+                .save_shortcuts
+                .iter()
+                .map(|extra| (&extra.hotkey, Shortcut::Save(extra.seconds))),
+        );
+        keys.extend(
+            config
+                .record_hotkey
+                .iter()
+                .map(|key| (key, Shortcut::Record)),
+        );
+    }
     let mut failed = Vec::new();
-    let mut register = |id, text: &str, parsed: Result<Hotkey>| {
-        let result = parsed.and_then(|key| {
+    for (id, (text, _)) in (1..).zip(&keys) {
+        let result = Hotkey::parse(text).and_then(|key| {
             Ok(unsafe { RegisterHotKey(None, id, key.modifiers | MOD_NOREPEAT, key.vk) }?)
         });
         if let Err(e) = result {
             log(&format!("hotkey \"{text}\" could not be registered: {e:#}"));
-            failed.push(text.to_owned());
+            failed.push(text.as_str());
         }
-    };
-    let config = engine.config();
-    for ((id, mode), key) in SCREEN_IDS
-        .into_iter()
-        .zip(protocol::SCREENSHOT_MODES)
-        .zip(&config.screenshot_hotkeys)
-    {
-        if modes.contains(&mode) {
-            register(id, key, Hotkey::parse(key));
-        }
-    }
-    if !config.screenshots_only {
-        register(HOTKEY_ID, &config.hotkey, Hotkey::parse(&config.hotkey));
     }
     engine.set_hotkey_check(protocol::Check {
         name: "Keyboard shortcuts".into(),
@@ -226,17 +243,26 @@ fn register_shortcuts(engine: &Engine, modes: &[Mode]) {
             format!("Unavailable shortcuts: {}. Close other capture tools or change the shortcut, then restart the recorder.", failed.join(", "))
         },
     });
+    keys.into_iter().map(|(_, shortcut)| shortcut).collect()
 }
 
 fn save_clip_async(engine: Arc<Engine>, seconds: Option<u32>) {
     thread::spawn(move || {
-        let beep = match engine.save_clip(seconds) {
-            Ok(_) => MB_OK,
-            Err(e) => {
-                log(&format!("save failed: {e:#}"));
-                MB_ICONHAND
-            }
-        };
-        let _ = unsafe { MessageBeep(beep) };
+        if let Err(e) = engine.save_clip(seconds) {
+            report_failure("save failed", &e);
+        }
     });
+}
+
+fn toggle_recording_async(engine: Arc<Engine>) {
+    thread::spawn(move || {
+        if let Err(e) = engine.toggle_recording() {
+            report_failure("recording to a file failed", &e);
+        }
+    });
+}
+
+fn report_failure(action: &str, error: &anyhow::Error) {
+    log(&format!("{action}: {error:#}"));
+    let _ = unsafe { MessageBeep(MB_ICONHAND) };
 }

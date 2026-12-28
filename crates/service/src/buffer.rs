@@ -3,6 +3,7 @@ use std::collections::VecDeque;
 use bytes::Bytes;
 use media::mp4::VideoCodec;
 
+use crate::recording::{Event, Tap};
 use crate::util::HNS_PER_SEC;
 
 #[derive(Clone)]
@@ -13,7 +14,7 @@ pub struct Packet {
     pub keyframe: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct VideoFormat {
     pub width: u32,
     pub height: u32,
@@ -41,6 +42,8 @@ pub struct ReplayBuffer {
     audio_names: Vec<String>,
     audio: Vec<VecDeque<Packet>>,
     format: Option<VideoFormat>,
+    /// Also gets everything stored here while recording to a file.
+    tap: Option<Tap>,
 }
 
 impl ReplayBuffer {
@@ -51,11 +54,45 @@ impl ReplayBuffer {
             audio_names: Vec::new(),
             audio: Vec::new(),
             format: None,
+            tap: None,
+        }
+    }
+
+    /// Copies everything to `tap` from now on, beginning with the latest keyframe.
+    pub fn attach(&mut self, tap: Tap) {
+        if let Some(format) = &self.format {
+            tap.send(Event::Format(format.clone()));
+        }
+        tap.send(Event::AudioTracks(self.audio_names.clone()));
+        if let Some(first) = self.video.iter().rposition(|p| p.keyframe) {
+            let start = self.video[first].pts;
+            for packet in self.video.range(first..) {
+                tap.send(Event::Video(packet.clone()));
+            }
+            for (track, queue) in self.audio.iter().enumerate() {
+                for packet in queue.iter().filter(|p| p.pts >= start) {
+                    tap.send(Event::Audio(track, packet.clone()));
+                }
+            }
+        }
+        self.tap = Some(tap);
+    }
+
+    pub fn detach(&mut self) {
+        self.tap = None;
+    }
+
+    fn copy(&self, event: impl FnOnce() -> Event) {
+        if let Some(tap) = &self.tap {
+            tap.send(event());
         }
     }
 
     pub fn set_format(&mut self, format: VideoFormat) {
-        self.format = Some(format);
+        if self.format.as_ref() != Some(&format) {
+            self.copy(|| Event::Format(format.clone()));
+            self.format = Some(format);
+        }
     }
 
     pub fn has_format(&self) -> bool {
@@ -67,14 +104,17 @@ impl ReplayBuffer {
     pub fn restart_video(&mut self) {
         self.video.clear();
         self.format = None;
+        self.copy(|| Event::RestartVideo);
     }
 
     pub fn set_audio_tracks(&mut self, names: Vec<String>) {
         self.audio = names.iter().map(|_| VecDeque::new()).collect();
         self.audio_names = names;
+        self.copy(|| Event::AudioTracks(self.audio_names.clone()));
     }
 
     pub fn push_video(&mut self, packet: Packet) {
+        self.copy(|| Event::Video(packet.clone()));
         let cutoff = packet.pts - self.retention_hns;
         self.video.push_back(packet);
 
@@ -92,6 +132,7 @@ impl ReplayBuffer {
     }
 
     pub fn push_audio(&mut self, track: usize, packet: Packet) {
+        self.copy(|| Event::Audio(track, packet.clone()));
         let Some(queue) = self.audio.get_mut(track) else {
             return;
         };

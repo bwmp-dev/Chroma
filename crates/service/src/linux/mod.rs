@@ -24,8 +24,10 @@ extern "C" fn quit_signal(_: libc::c_int) {
     QUIT.store(true, Ordering::Relaxed);
 }
 
+#[derive(Clone)]
 pub enum Event {
-    Save,
+    Save(Option<u32>),
+    Record,
     Screenshot(protocol::Mode),
     SaveVoice(u32),
     ConfigChanged,
@@ -39,7 +41,7 @@ pub fn validate(config: &Config) -> Result<()> {
                 || config.audio_target == protocol::AudioTarget::Desktop),
         "Per-app audio is unavailable on Linux. Select desktop audio."
     );
-    for text in std::iter::once(&config.hotkey).chain(&config.screenshot_hotkeys) {
+    for text in config.hotkeys() {
         hotkey::parse(text).context("invalid hotkey")?;
     }
     // Per-game choices are dormant during portal capture and remain usable back on X11.
@@ -96,7 +98,7 @@ fn run() -> Result<()> {
             .spawn(move || listener.serve(service, stop))?
     };
     #[cfg(feature = "tray")]
-    let tray = match Tray::new(service.screenshots.modes()) {
+    let mut tray = match Tray::new(service.screenshots.modes()) {
         Ok(tray) => Some(tray),
         Err(error) => {
             log(&format!(
@@ -114,7 +116,8 @@ fn run() -> Result<()> {
     while !QUIT.load(Ordering::Relaxed) {
         match receiver.recv_timeout(Duration::from_millis(25)) {
             Ok(Event::Screenshot(mode)) => screenshots::take(&service, mode, false),
-            Ok(Event::Save) => save(engine.clone(), None),
+            Ok(Event::Save(seconds)) => save(engine.clone(), seconds),
+            Ok(Event::Record) => toggle_recording(engine.clone()),
             Ok(Event::SaveVoice(seconds))
                 if last_voice.is_none_or(|time| time.elapsed() >= Duration::from_secs(3)) =>
             {
@@ -124,8 +127,8 @@ fn run() -> Result<()> {
             Ok(Event::ConfigChanged) => {
                 let configured = engine.config();
                 if configured.screenshots_only != current_hotkey.screenshots_only
-                    || configured.hotkey != current_hotkey.hotkey
-                    || configured.screenshot_hotkeys != current_hotkey.screenshot_hotkeys
+                    || configured.save_shortcuts != current_hotkey.save_shortcuts
+                    || !configured.hotkeys().eq(current_hotkey.hotkeys())
                 {
                     drop(hotkey);
                     hotkey = hotkey::Registration::start(
@@ -142,7 +145,7 @@ fn run() -> Result<()> {
         }
         hotkey.poll();
         #[cfg(feature = "tray")]
-        if let Some(tray) = &tray {
+        if let Some(tray) = &mut tray {
             if updated.elapsed() >= Duration::from_secs(1) {
                 tray.update(&engine);
                 updated = Instant::now();
@@ -150,6 +153,8 @@ fn run() -> Result<()> {
             while let Ok(event) = MenuEvent::receiver().try_recv() {
                 if event.id == tray.save.id() {
                     save(engine.clone(), None);
+                } else if event.id == tray.record.id() {
+                    toggle_recording(engine.clone());
                 } else if let Some(shot) = tray.screenshot(&event.id) {
                     screenshots::take(&service, shot.mode, shot.save);
                 } else if event.id == tray.open.id() {
@@ -185,6 +190,14 @@ fn save(engine: Arc<Engine>, seconds: Option<u32>) {
     thread::spawn(move || {
         if let Err(error) = engine.save_clip(seconds) {
             log(&format!("save failed: {error:#}"));
+        }
+    });
+}
+
+fn toggle_recording(engine: Arc<Engine>) {
+    thread::spawn(move || {
+        if let Err(error) = engine.toggle_recording() {
+            log(&format!("recording to a file failed: {error:#}"));
         }
     });
 }

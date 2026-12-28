@@ -28,6 +28,12 @@ impl Replay for Recorder {
     fn save(&self) -> Result<PathBuf> {
         self.engine.save_clip(None)
     }
+    fn start_recording(&self) -> Result<()> {
+        self.engine.start_recording()
+    }
+    fn stop_recording(&self) -> Result<PathBuf> {
+        self.engine.stop_recording()
+    }
     fn config(&self) -> Config {
         self.engine.config()
     }
