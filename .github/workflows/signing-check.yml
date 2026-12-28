@@ -1,0 +1,40 @@
+name: Windows signing check
+
+on: workflow_dispatch
+
+permissions: {}
+
+jobs:
+  sample:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 5
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - name: Build a standalone signing sample
+        shell: powershell
+        run: |
+          Add-Type -OutputAssembly "$PWD\SigningCheck.exe" -OutputType ConsoleApplication -TypeDefinition @'
+          public static class SigningCheck {
+              public static void Main() {
+                  System.Console.WriteLine("Chroma signing check");
+              }
+          }
+          '@
+      - name: Upload the unsigned sample
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-check
+          path: SigningCheck.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    needs: sample
+    permissions:
+      id-token: write
+    uses: bwmp-dev/.github/.github/workflows/sign-windows.yml@9f59b11c9328657b7c2c44cd8968a10125b725b1
+    with:
+      artifact-id: ${{ needs.sample.outputs.artifact-id }}
