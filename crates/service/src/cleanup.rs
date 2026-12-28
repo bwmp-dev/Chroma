@@ -11,11 +11,11 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
+use protocol::OWNED_DIR;
 
 use crate::util::log;
 
 static CLEANUP_LOCK: Mutex<()> = Mutex::new(());
-const OWNED_DIR: &str = ".chroma-owned";
 
 fn linked(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]

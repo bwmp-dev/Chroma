@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
@@ -138,6 +139,15 @@ fn recycled(result: i32, aborted: bool) -> io::Result<()> {
             "Windows couldn't move it to the Recycle Bin (error {result:#x})"
         ))),
     }
+}
+
+/// Renames a file, but never over another one. The error's kind is `CrossesDevices` if the new name
+/// is on another drive.
+pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    let (from, to) = (wide(from, 1), wide(to, 1));
+    let from = PCWSTR(from.as_ptr());
+    let renamed = unsafe { MoveFileExW(from, PCWSTR(to.as_ptr()), MOVE_FILE_FLAGS(0)) };
+    renamed.map_err(|_| io::Error::last_os_error())
 }
 
 /// Puts the file on the clipboard the way Explorer's Copy does, so it pastes into Discord,

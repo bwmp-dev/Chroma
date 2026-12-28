@@ -8,19 +8,26 @@ const COMMA: VirtualKey = VirtualKey(0xBC);
 
 const NONE: InputModifiers = InputModifiers::NONE;
 const CONTROL: InputModifiers = InputModifiers::CONTROL;
+const SHIFT: InputModifiers = InputModifiers::SHIFT;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Command {
     Search,
     Settings,
     Move(Direction),
+    /// Move, and select everything from where the selection started.
+    Extend(Direction),
+    /// Move, and leave the selection as it is.
+    MoveFocus(Direction),
+    ToggleSelected,
+    SelectAll,
     Open,
     Rename,
     Delete,
     Copy,
     /// Return from a clip's page to the library.
     Back,
-    /// Stop editing a clip, or else do the same as `Back`.
+    /// Stop editing a clip, or else do the same as `Back`. In the library, select nothing.
     Cancel,
     PlayPause,
     Tool(Tool),
@@ -33,7 +40,15 @@ pub enum Command {
 impl Command {
     /// Whether it runs again while its key is held.
     fn repeats(self) -> bool {
-        matches!(self, Self::Move(_))
+        matches!(self, Self::Move(_) | Self::Extend(_) | Self::MoveFocus(_))
+    }
+
+    /// Whether it only changes what is selected in the library.
+    fn selects(self) -> bool {
+        matches!(
+            self,
+            Self::Extend(_) | Self::MoveFocus(_) | Self::ToggleSelected | Self::SelectAll
+        )
     }
 }
 
@@ -80,6 +95,16 @@ fn drawing_command(key: VirtualKey, modifiers: InputModifiers) -> Option<Command
     }
 }
 
+fn direction(key: VirtualKey) -> Option<Direction> {
+    Some(match key {
+        VirtualKey::LEFT => Direction::Previous,
+        VirtualKey::RIGHT => Direction::Next,
+        VirtualKey::UP => Direction::Up,
+        VirtualKey::DOWN => Direction::Down,
+        _ => return None,
+    })
+}
+
 fn command(key: VirtualKey, modifiers: InputModifiers, focus: Focus) -> Option<Command> {
     if focus == Focus::Dialog {
         return None;
@@ -97,10 +122,11 @@ fn command(key: VirtualKey, modifiers: InputModifiers, focus: Focus) -> Option<C
         (CONTROL, COMMA) => return Some(Command::Settings),
         (InputModifiers::ALT, VirtualKey::LEFT) => return Some(Command::Back),
         (CONTROL, VirtualKey::C) => Command::Copy,
-        (NONE, VirtualKey::LEFT) => Command::Move(Direction::Previous),
-        (NONE, VirtualKey::RIGHT) => Command::Move(Direction::Next),
-        (NONE, VirtualKey::UP) => Command::Move(Direction::Up),
-        (NONE, VirtualKey::DOWN) => Command::Move(Direction::Down),
+        (CONTROL, VirtualKey::A) => Command::SelectAll,
+        (CONTROL, VirtualKey::SPACE) => Command::ToggleSelected,
+        (NONE, key) if let Some(direction) = direction(key) => Command::Move(direction),
+        (SHIFT, key) if let Some(direction) = direction(key) => Command::Extend(direction),
+        (CONTROL, key) if let Some(direction) = direction(key) => Command::MoveFocus(direction),
         (NONE, VirtualKey::ENTER) if focus == Focus::Card => Command::Open,
         (NONE, VirtualKey::DELETE) => Command::Delete,
         (NONE, F2) => Command::Rename,
@@ -110,8 +136,9 @@ fn command(key: VirtualKey, modifiers: InputModifiers, focus: Focus) -> Option<C
     };
     let file = matches!(command, Command::Rename | Command::Delete | Command::Copy);
     let runs = match focus {
-        Focus::Card | Focus::Favorite => !matches!(command, Command::Cancel | Command::PlayPause),
-        Focus::Page => matches!(command, Command::Move(_)),
+        Focus::Card | Focus::Favorite => command != Command::PlayPause,
+        Focus::Page => command.selects() || matches!(command, Command::Move(_) | Command::Cancel),
+        _ if command.selects() => false,
         Focus::Commands => file || command == Command::Cancel,
         Focus::Player => !matches!(command, Command::Move(Direction::Up | Direction::Down)),
         Focus::Strip => !matches!(command, Command::Move(_)),
@@ -155,9 +182,36 @@ mod tests {
             // Such as while typing in the search box.
             assert_eq!(command(key, modifiers, Focus::Elsewhere), None);
             assert_eq!(command(key, modifiers, Focus::Dialog), None);
+            assert_eq!(
+                command(key, modifiers, Focus::Player).is_some(),
+                !matches!(
+                    expected,
+                    Command::Move(Direction::Up | Direction::Down) | Command::Open
+                )
+            );
             let moves = matches!(expected, Command::Move(_));
             let on_page = moves.then_some(expected);
             assert_eq!(command(key, modifiers, Focus::Page), on_page);
+        }
+    }
+
+    #[test]
+    fn selection_keys_work_only_in_the_library() {
+        for (key, modifiers, expected) in [
+            (VirtualKey::A, CONTROL, Command::SelectAll),
+            (VirtualKey::SPACE, CONTROL, Command::ToggleSelected),
+            (VirtualKey::RIGHT, SHIFT, Command::Extend(Direction::Next)),
+            (VirtualKey::UP, CONTROL, Command::MoveFocus(Direction::Up)),
+            (VirtualKey::ESCAPE, NONE, Command::Cancel),
+        ] {
+            for focus in [Focus::Card, Focus::Favorite, Focus::Page] {
+                assert_eq!(command(key, modifiers, focus), Some(expected));
+            }
+            // The search box has its own.
+            assert_eq!(command(key, modifiers, Focus::Elsewhere), None);
+            assert_eq!(command(key, modifiers, Focus::Dialog), None);
+            let on_player = command(key, modifiers, Focus::Player);
+            assert_eq!(on_player.is_some(), expected == Command::Cancel);
         }
     }
 
@@ -197,8 +251,8 @@ mod tests {
             assert_eq!(command(key, NONE, Focus::Player), on_page);
             assert_eq!(command(key, NONE, Focus::Commands), on_commands);
         }
+        assert_eq!(command(VirtualKey::SPACE, NONE, Focus::Card), None);
         for key in [VirtualKey::SPACE, VirtualKey::ESCAPE] {
-            assert_eq!(command(key, NONE, Focus::Card), None);
             assert_eq!(command(key, NONE, Focus::Elsewhere), None);
         }
         let alt_left = |focus| command(VirtualKey::LEFT, InputModifiers::ALT, focus);
@@ -271,6 +325,8 @@ mod tests {
     #[test]
     fn only_moving_repeats_while_a_key_is_held() {
         assert!(Command::Move(Direction::Next).repeats());
+        assert!(Command::Extend(Direction::Next).repeats());
+        assert!(!Command::ToggleSelected.repeats());
         assert!(!Command::Delete.repeats());
         assert!(!Command::Open.repeats());
     }

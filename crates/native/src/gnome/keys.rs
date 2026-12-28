@@ -9,6 +9,13 @@ pub enum Command {
     Act(ClipAction),
     Menu,
     Move(Motion),
+    /// Move, and select everything from where the selection started.
+    Extend(Motion),
+    /// Move, and leave the selection as it is.
+    MoveFocus(Motion),
+    ToggleSelected,
+    SelectAll,
+    ClearSelection,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -20,7 +27,7 @@ pub enum Motion {
     Last,
 }
 
-pub const KEYS: [(&str, Command); 13] = [
+const KEYS: [(&str, Command); 8] = [
     (
         "Return|KP_Enter|ISO_Enter|space",
         Command::Act(ClipAction::Open),
@@ -29,23 +36,49 @@ pub const KEYS: [(&str, Command); 13] = [
     ("F2", Command::Act(ClipAction::Rename)),
     ("Delete|KP_Delete", Command::Act(ClipAction::Delete)),
     ("Menu|<Shift>F10", Command::Menu),
-    (
-        "Left|KP_Left",
-        Command::Move(Motion::By(Direction::Previous)),
-    ),
-    ("Right|KP_Right", Command::Move(Motion::By(Direction::Next))),
-    ("Up|KP_Up", Command::Move(Motion::By(Direction::Up))),
-    ("Down|KP_Down", Command::Move(Motion::By(Direction::Down))),
-    ("Page_Up|KP_Page_Up", Command::Move(Motion::PageUp)),
-    ("Page_Down|KP_Page_Down", Command::Move(Motion::PageDown)),
-    ("Home|KP_Home", Command::Move(Motion::First)),
-    ("End|KP_End", Command::Move(Motion::Last)),
+    ("<Control>space", Command::ToggleSelected),
+    ("<Control>a", Command::SelectAll),
+    ("Escape", Command::ClearSelection),
 ];
+
+/// The keys that move, each also on the number pad.
+const MOTIONS: [(&str, Motion); 8] = [
+    ("Left", Motion::By(Direction::Previous)),
+    ("Right", Motion::By(Direction::Next)),
+    ("Up", Motion::By(Direction::Up)),
+    ("Down", Motion::By(Direction::Down)),
+    ("Page_Up", Motion::PageUp),
+    ("Page_Down", Motion::PageDown),
+    ("Home", Motion::First),
+    ("End", Motion::Last),
+];
+
+/// Each command with its keys, as `gtk::ShortcutTrigger::parse_string` reads them.
+pub fn keys() -> impl Iterator<Item = (String, Command)> {
+    let moves = MOTIONS.into_iter().flat_map(|(key, motion)| {
+        [
+            ("", Command::Move(motion)),
+            ("<Shift>", Command::Extend(motion)),
+            ("<Control>", Command::MoveFocus(motion)),
+        ]
+        .map(|(modifier, command)| (format!("{modifier}{key}|{modifier}KP_{key}"), command))
+    });
+    let keys = KEYS.into_iter();
+    keys.map(|(keys, command)| (keys.into(), command))
+        .chain(moves)
+}
 
 impl Command {
     /// Whether it runs again while its key is held.
     pub fn repeats(self) -> bool {
-        matches!(self, Self::Move(_))
+        self.motion().is_some()
+    }
+
+    pub fn motion(self) -> Option<Motion> {
+        match self {
+            Self::Move(motion) | Self::Extend(motion) | Self::MoveFocus(motion) => Some(motion),
+            _ => None,
+        }
     }
 }
 
@@ -85,9 +118,24 @@ mod tests {
 
     #[test]
     fn only_moving_repeats_while_a_key_is_held() {
-        for (_, command) in KEYS {
-            assert_eq!(command.repeats(), matches!(command, Command::Move(_)));
-        }
+        let repeating = keys().filter(|(_, command)| command.repeats()).count();
+        assert_eq!(repeating, 3 * MOTIONS.len());
+        assert!(KEYS.iter().all(|(_, command)| !command.repeats()));
+    }
+
+    #[test]
+    fn moving_with_shift_selects_and_with_control_does_not() {
+        let command = |key: &str| {
+            let mut found = keys().filter(|(keys, _)| keys.split('|').any(|other| other == key));
+            let (_, command) = found.next().unwrap();
+            assert_eq!(found.count(), 0, "{key} has one command");
+            command
+        };
+        let down = Motion::By(Direction::Down);
+        assert_eq!(command("Down"), Command::Move(down));
+        assert_eq!(command("<Shift>KP_Down"), Command::Extend(down));
+        assert_eq!(command("<Control>Down"), Command::MoveFocus(down));
+        assert_eq!(command("<Shift>End"), Command::Extend(Motion::Last));
     }
 
     #[test]

@@ -6,9 +6,11 @@ use std::{io, mem};
 use chrono::{Local, NaiveDate};
 use protocol::Config;
 
+use crate::batch::{self, Batch, Report};
 use crate::browse::{self, Filter, Group, Library as Contents};
 use crate::clips::{self, Clip};
 use crate::recorder;
+use crate::selection::Selection;
 
 /// How long `Work::Wait` lasts.
 pub const INTERVAL: Duration = Duration::from_secs(2);
@@ -45,6 +47,9 @@ pub enum Event {
     /// The clip, and its new path. There is no `Work::Notify` for this, because an error belongs in
     /// the rename dialog while that is open.
     Renamed(PathBuf, io::Result<PathBuf>),
+    /// Change several clips. Ignored while others are being changed.
+    Batch(Batch, Vec<Clip>),
+    BatchDone(Report),
 }
 
 /// Something done to a clip's file.
@@ -56,6 +61,7 @@ pub enum ClipAction {
     Rename,
     Delete,
     Favorite,
+    Move,
 }
 
 impl ClipAction {
@@ -67,6 +73,7 @@ impl ClipAction {
             Self::Rename => "Couldn't rename the clip",
             Self::Delete => "Couldn't delete the capture",
             Self::Favorite => "Couldn't update favorites",
+            Self::Move => "Couldn't move the clip",
         };
         format!("{failure}: {e}")
     }
@@ -78,8 +85,8 @@ impl ClipAction {
     }
 }
 
-/// What the window must do after an event. It does `Wait`, `ShowFolder` and `Notify` itself, and
-/// passes the others to `run` in the background.
+/// What the window must do after an event. It does `Wait`, `ShowFolder`, `Notify` and `NotifyBatch`
+/// itself, and passes the others to `run` in the background.
 #[derive(Debug, PartialEq)]
 pub enum Work {
     ReadConfig,
@@ -98,6 +105,9 @@ pub enum Work {
     Delete(PathBuf),
     /// Show an action's error, or the text it succeeded with.
     Notify(ClipAction, PathBuf, Result<Option<String>, String>),
+    Batch(Batch, Vec<Clip>),
+    /// `Notify` for several clips.
+    NotifyBatch(ClipAction, Result<Option<String>, String>),
 }
 
 /// Does work that may block, and returns the event to send back. None for work that only a window
@@ -124,7 +134,8 @@ pub fn run(work: Work) -> Option<Event> {
             let result = existing(&path).and_then(|()| clips::rename(&path, &name));
             Event::Renamed(path, result)
         }
-        Work::Wait | Work::ShowFolder(_) | Work::Notify(..) => return None,
+        Work::Batch(batch, clips) => Event::BatchDone(batch::run(batch, &clips)),
+        Work::Wait | Work::ShowFolder(_) | Work::Notify(..) | Work::NotifyBatch(..) => return None,
     })
 }
 
@@ -185,14 +196,19 @@ pub struct Session {
     scan_again: bool,
     /// How many renames and deletes are being done or waiting.
     changing: u32,
-    /// Renames and deletes to start once a favorite is saved.
+    /// Renames, deletes and batches to start once a favorite is saved.
     waiting: Vec<Work>,
+    /// What is being done to several clips. Unlike a rename or delete this can take minutes, so
+    /// scans and favorites go on.
+    batch: Option<String>,
 
     filter: Filter,
     query: String,
     game: Option<String>,
     today: NaiveDate,
     groups: Vec<Group>,
+    /// Of the shown clips.
+    selection: Selection,
     /// Those not taken yet, without `Change::Shown`.
     changes: Vec<Change>,
     /// Whether `Change::Shown` is the last of them.
@@ -217,11 +233,13 @@ impl Default for Session {
             scan_again: false,
             changing: 0,
             waiting: Vec::new(),
+            batch: None,
             filter: Filter::All,
             query: String::new(),
             game: None,
             today: Local::now().date_naive(),
             groups: Vec::new(),
+            selection: Selection::default(),
             changes: Vec::new(),
             arranged: false,
         }
@@ -284,7 +302,7 @@ impl Session {
                     ClipAction::Delete => {
                         self.finish_change();
                         if result.is_ok() {
-                            self.remove(&path);
+                            self.remove(std::slice::from_ref(&path));
                         }
                         work.extend(self.save_favorite());
                     }
@@ -304,6 +322,24 @@ impl Session {
                     self.rename(&path, &new);
                 }
                 work.extend(self.save_favorite());
+                work.extend(self.refresh());
+            }
+            Event::Batch(batch, clips) if self.batch.is_none() && !clips.is_empty() => {
+                self.batch = Some(batch.progress(clips.len()));
+                self.arranged = true;
+                work.extend(self.once_saved(Work::Batch(batch, clips)));
+            }
+            Event::Batch(..) => {}
+            Event::BatchDone(report) => {
+                self.batch = None;
+                self.arranged = true;
+                // A running scan may have read the folder before it was done.
+                self.scanning = None;
+                work.push(Work::NotifyBatch(report.batch.action(), report.result()));
+                match report.batch {
+                    Batch::Favorite(favorite) => self.favorites_saved(&report.done, favorite),
+                    Batch::Delete { .. } | Batch::Move(_) => self.remove(&report.done),
+                }
                 work.extend(self.refresh());
             }
         }
@@ -354,6 +390,38 @@ impl Session {
     /// The shown clips by day.
     pub fn groups(&self) -> &[Group] {
         &self.groups
+    }
+
+    /// The clips to change together, always among the shown ones.
+    pub fn selection(&self) -> &Selection {
+        &self.selection
+    }
+
+    pub fn selected_clips(&self) -> Vec<Clip> {
+        self.selection.clips(&self.groups)
+    }
+
+    /// See `Selection::toggle`.
+    pub fn toggle(&mut self, path: &Path, current: Option<&Path>) {
+        self.selection.toggle(&self.groups, path, current);
+    }
+
+    /// See `Selection::extend`.
+    pub fn extend(&mut self, path: &Path, current: Option<&Path>) {
+        self.selection.extend(&self.groups, path, current);
+    }
+
+    pub fn select_all(&mut self) {
+        self.selection.select_all(&self.groups);
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection.clear();
+    }
+
+    /// What is being done to several clips, if anything.
+    pub fn batch(&self) -> Option<&str> {
+        self.batch.as_deref()
     }
 
     /// The file names of the favorites, including those not saved yet.
@@ -436,11 +504,15 @@ impl Session {
     /// Starts a rename or delete, or keeps it for when the running favorite change is saved.
     fn change(&mut self, change: Work) -> Option<Work> {
         self.changing += 1;
+        self.once_saved(change)
+    }
+
+    fn once_saved(&mut self, work: Work) -> Option<Work> {
         if self.saving {
-            self.waiting.push(change);
+            self.waiting.push(work);
             return None;
         }
-        Some(change)
+        Some(work)
     }
 
     /// Ends a rename or delete. A scan from before then may be out of date.
@@ -478,6 +550,7 @@ impl Session {
             set_favorite(&mut self.saved_favorites, old, false);
             set_favorite(&mut self.saved_favorites, new, true);
         }
+        self.selection.rename(old, new);
         self.changes.push(Change::Renamed(old.into(), new.into()));
         self.change_clips(|clips| {
             if let Some(clip) = clips.iter_mut().find(|clip| clip.path == old) {
@@ -491,18 +564,52 @@ impl Session {
         });
     }
 
-    /// Forgets a deleted file.
-    fn remove(&mut self, path: &Path) {
-        self.favorite_changes.retain(|(other, _)| other != path);
-        if path.parent() != self.dir() {
+    /// Forgets files that are gone.
+    fn remove(&mut self, paths: &[PathBuf]) {
+        let gone: HashSet<_> = paths.iter().collect();
+        self.favorite_changes
+            .retain(|(path, _)| !gone.contains(path));
+        if paths.iter().all(|path| path.parent() != self.dir()) {
             return;
         }
-        if self.position(path).is_some() {
-            let next = self.neighbor(path);
-            self.changes.push(Change::Removed(path.into(), next));
+        for path in paths {
+            set_favorite(&mut self.saved_favorites, path, false);
         }
-        set_favorite(&mut self.saved_favorites, path, false);
-        self.change_clips(|clips| clips.retain(|clip| clip.path != path));
+        let removed = self.removed(&gone);
+        self.changes.extend(removed);
+        self.change_clips(|clips| clips.retain(|clip| !gone.contains(&clip.path)));
+    }
+
+    /// The changes for shown clips that go away together.
+    fn removed(&self, gone: &HashSet<&PathBuf>) -> Vec<Change> {
+        let shown: Vec<_> = self.shown().map(|clip| &clip.path).collect();
+        let last = shown.iter().rev().find(|path| !gone.contains(*path));
+        let mut next = None;
+        let mut changes = Vec::new();
+        for &path in shown.iter().rev() {
+            if gone.contains(path) {
+                let neighbor = next.or(last.copied()).cloned();
+                changes.push(Change::Removed(path.clone(), neighbor));
+            } else {
+                next = Some(path);
+            }
+        }
+        changes
+    }
+
+    fn favorites_saved(&mut self, paths: &[PathBuf], favorite: bool) {
+        self.saves += 1;
+        if paths.iter().all(|path| path.parent() != self.dir()) {
+            return;
+        }
+        for path in paths {
+            set_favorite(&mut self.saved_favorites, path, favorite);
+        }
+        if self.filter == Filter::Favorites && !favorite {
+            let removed = self.removed(&paths.iter().collect());
+            self.changes.extend(removed);
+        }
+        self.arrange();
     }
 
     fn change_clips(&mut self, change: impl FnOnce(&mut Vec<Clip>)) {
@@ -595,6 +702,7 @@ impl Session {
             groups.retain(|group| !group.clips.is_empty());
         }
         self.groups = groups;
+        self.selection.retain_shown(&self.groups);
         self.arranged = true;
     }
 }
@@ -1151,5 +1259,178 @@ mod tests {
         }
         assert!(b.exists());
         assert!(run(Work::Wait).is_none());
+    }
+
+    fn paths(names: &[&str]) -> Vec<PathBuf> {
+        names.iter().map(|name| path(name)).collect()
+    }
+
+    fn selected(session: &Session) -> Vec<String> {
+        let clips = session.selected_clips().into_iter();
+        clips.map(|clip| clip.name).collect()
+    }
+
+    /// A folder of its own with these files.
+    fn folder(names: &[&str]) -> (tempfile::TempDir, Session) {
+        let folder = tempfile::tempdir().unwrap();
+        for name in names {
+            fs::write(folder.path().join(name), name).unwrap();
+        }
+        let mut session = Session::default();
+        let config = config(folder.path().to_str().unwrap());
+        let work = session.handle(Event::ConfigRead(Ok(config)));
+        finish(&mut session, work);
+        session.take_changes();
+        (folder, session)
+    }
+
+    /// Does the work and all that follows, and returns the results to show.
+    fn finish(session: &mut Session, mut work: Vec<Work>) -> Vec<Result<Option<String>, String>> {
+        let mut results = Vec::new();
+        while !work.is_empty() {
+            let events: Vec<_> = work
+                .into_iter()
+                .filter_map(|work| match work {
+                    Work::NotifyBatch(_, result) => {
+                        results.push(result);
+                        None
+                    }
+                    work => run(work),
+                })
+                .collect();
+            work = events
+                .into_iter()
+                .flat_map(|event| session.handle(event))
+                .collect();
+        }
+        results
+    }
+
+    #[test]
+    fn a_filter_search_or_scan_drops_hidden_clips_from_the_selection() {
+        let clips = || {
+            vec![
+                clip("a.png", 1),
+                clip("b.mp4", 2),
+                clip("c.png", 3),
+                clip("d.png", 4),
+            ]
+        };
+        let mut session = showing(clips());
+        session.select_all();
+        session.show(&Filter::Screenshots, "");
+        assert_eq!(selected(&session), ["a.png", "c.png", "d.png"]);
+        session.show(&Filter::Screenshots, "c");
+        assert_eq!(selected(&session), ["c.png"]);
+        session.show(&Filter::All, "");
+        assert_eq!(selected(&session), ["c.png"]);
+
+        session.select_all();
+        let next = scan(&session.handle(Event::Refresh));
+        session.handle(scanned(next, clips()[1..].to_vec(), &[]));
+        assert_eq!(selected(&session), ["b.mp4", "c.png", "d.png"]);
+        session.handle(Event::Rename(path("b.mp4"), "e".into()));
+        session.handle(Event::Renamed(path("b.mp4"), Ok(path("e.mp4"))));
+        assert_eq!(selected(&session), ["e.mp4", "c.png", "d.png"]);
+        delete(&mut session, "c.png", Ok(()));
+        assert_eq!(selected(&session), ["e.mp4", "d.png"]);
+        session.handle(Event::ConfigRead(Ok(config("other"))));
+        assert!(session.selection().is_empty());
+    }
+
+    #[test]
+    fn a_partly_failed_move_keeps_only_the_failed_clips_selected() {
+        let (folder, mut session) = folder(&["a.mp4", "b.mp4", "c.mp4"]);
+        let target = tempfile::tempdir().unwrap();
+        fs::write(target.path().join("b.mp4"), "taken").unwrap();
+        session.select_all();
+        let batch = Batch::Move(target.path().into());
+        let work = session.handle(Event::Batch(batch, session.selected_clips()));
+        assert_eq!(session.batch(), Some("Moving 3…"));
+        let results = finish(&mut session, work);
+        assert_eq!(
+            results,
+            [Err(
+                "Couldn't move 1 of 3: b.mp4 (the folder already has a file with this name)".into()
+            )]
+        );
+        assert_eq!(session.batch(), None);
+        assert_eq!(shown(&session), ["b.mp4"]);
+        assert_eq!(selected(&session), ["b.mp4"]);
+        assert!(folder.path().join("b.mp4").exists());
+        assert!(target.path().join("c.mp4").exists());
+    }
+
+    #[test]
+    fn unstarred_clips_leave_the_favorites_page_together() {
+        let (folder, mut session) = folder(&["a.mp4", "b.mp4", "c.mp4"]);
+        let clips = |session: &Session| session.shown().cloned().collect::<Vec<_>>();
+        let all = clips(&session);
+        let work = session.handle(Event::Batch(Batch::Favorite(true), all));
+        assert_eq!(finish(&mut session, work), [Ok(None)]);
+        session.show(&Filter::Favorites, "");
+        let all = clips(&session);
+        assert_eq!(all.len(), 3);
+        session.take_changes();
+        session.select_all();
+        session.toggle(&all[2].path, None);
+        let batch = Batch::favorite(&session.selected_clips(), session.favorites());
+        assert_eq!(batch, Batch::Favorite(false));
+        let work = session.handle(Event::Batch(batch, session.selected_clips()));
+        finish(&mut session, work);
+        let next = Some(all[2].path.clone());
+        assert!(
+            session
+                .take_changes()
+                .contains(&Change::Removed(all[0].path.clone(), next))
+        );
+        assert_eq!(clips(&session), all[2..]);
+        assert!(session.selection().is_empty());
+        assert_eq!(protocol::load_favorites(folder.path()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn clips_removed_together_give_way_to_the_nearest_that_stays() {
+        let names = ["a.png", "b.png", "c.png", "d.png"];
+        let clips = || names.iter().zip(1..).map(|(name, i)| clip(name, i));
+        let removed = |gone: &[&str]| {
+            let mut session = showing(clips().collect());
+            session.remove(&paths(gone));
+            let changes = session.take_changes().into_iter();
+            let mut removed: Vec<_> = changes
+                .filter_map(|change| match change {
+                    Change::Removed(path, next) => Some((path, next)),
+                    _ => None,
+                })
+                .collect();
+            removed.sort();
+            removed
+        };
+        let change = |name, next: Option<&str>| (path(name), next.map(path));
+        assert_eq!(
+            removed(&["b.png", "a.png", "d.png"]),
+            [
+                change("a.png", Some("c.png")),
+                change("b.png", Some("c.png")),
+                change("d.png", Some("c.png"))
+            ]
+        );
+        assert!(removed(&names).iter().all(|(_, next)| next.is_none()));
+    }
+
+    #[test]
+    fn a_batch_waits_for_a_favorite_being_saved_and_runs_alone() {
+        let mut session = showing(vec![clip("a.png", 1), clip("b.png", 2)]);
+        session.handle(Event::Favorite(path("a.png")));
+        let batch = || Event::Batch(Batch::Delete { favorites: true }, vec![clip("a.png", 1)]);
+        assert_eq!(session.handle(batch()), []);
+        assert_eq!(session.handle(batch()), []);
+        let work = session.handle(finished(ClipAction::Favorite, "a.png", Ok(())));
+        let batches = work.iter().filter(|work| matches!(work, Work::Batch(..)));
+        assert_eq!(batches.count(), 1);
+        // It may take minutes, in which new clips still show up.
+        let next = scan(&work);
+        session.handle(scanned(next, vec![clip("new.png", 0)], &[]));
+        assert_eq!(shown(&session), ["new.png"]);
     }
 }

@@ -3,6 +3,7 @@ use std::rc::Rc;
 
 use library::clips::{self, Clip};
 use library::platform;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_SHIFT};
 use windows_reactor::*;
 
 use super::keys::{self, Command, Focus};
@@ -21,8 +22,19 @@ const STAR_FILLED_GLYPH: &str = "\u{E735}";
 #[derive(Clone, Debug, PartialEq)]
 pub enum CardAction {
     Select(PathBuf),
+    /// Selects one more clip or one less, with the pointer and Ctrl.
+    Pick(PathBuf),
+    /// Selects a range up to the clip.
+    PickRange(PathBuf),
+    /// The clip's check box was clicked.
+    Check(PathBuf),
+    /// The clip's menu opens.
+    Menu(PathBuf),
+    Selection(SelectionAction),
     /// The card has the keyboard focus.
     Focused(PathBuf),
+    /// Clicking the card gave it the keyboard focus. The click itself follows.
+    Pressed(PathBuf),
     Unfocused(PathBuf),
     /// The request with this number, from `CardInput::focus`, failed.
     FocusFailed(u32),
@@ -37,6 +49,18 @@ pub enum CardAction {
     Reveal(PathBuf),
     Rename(PathBuf),
     Delete(PathBuf),
+}
+
+/// Something done to all selected clips, or to which are selected.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SelectionAction {
+    All,
+    Clear,
+    /// Adds them to the favorites, or removes them if they all are.
+    Favorite,
+    /// Asks for a folder to move them to.
+    Move,
+    Delete,
 }
 
 type ToAction = fn(PathBuf) -> CardAction;
@@ -62,13 +86,63 @@ fn menu_action(key: &str, clip: &Clip) -> Option<CardAction> {
     Some(action(clip.path.clone()))
 }
 
+/// The commands for all selected clips.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SelectionMenu {
+    pub favorite: &'static str,
+    /// Whether nothing else is being done to several clips.
+    pub is_enabled: bool,
+}
+
+impl SelectionMenu {
+    pub fn items(self) -> [(&'static str, SelectionAction); 3] {
+        [
+            ("Move to…", SelectionAction::Move),
+            (self.favorite, SelectionAction::Favorite),
+            ("Delete", SelectionAction::Delete),
+        ]
+    }
+
+    fn view(self, on_action: Callback<CardAction>) -> Menu {
+        // Apart from the keys of a single clip's menu.
+        let key = |label| format!("selected {label}");
+        Menu::new(
+            self.items().map(|(label, _)| {
+                if self.is_enabled {
+                    MenuItem::item(key(label), label)
+                } else {
+                    MenuItem::disabled(key(label), label)
+                }
+            }),
+            move |chosen: Key| {
+                let mut items = self.items().into_iter();
+                if let Some((_, action)) =
+                    items.find(|(label, _)| chosen.as_str() == Some(&key(label)))
+                {
+                    on_action.call(CardAction::Selection(action));
+                }
+            },
+        )
+    }
+}
+
+fn is_pressed(key: VIRTUAL_KEY) -> bool {
+    unsafe { GetKeyState(key.0.into()) < 0 }
+}
+
 #[derive(Clone, PartialEq)]
 pub struct CardInput {
     pub clip: Rc<Clip>,
     pub image: Option<EncodedImage>,
     pub duration: Option<f64>,
     pub favorite: bool,
+    /// Whether it is the clip that most keys act on.
     pub selected: bool,
+    pub picked: bool,
+    /// Whether any clip is picked.
+    pub picking: bool,
+    /// Takes the place of the clip's own menu.
+    pub selection_menu: Option<SelectionMenu>,
     /// Set to a new number each time the card should take the keyboard focus.
     pub focus: Option<u32>,
     pub on_action: Callback<CardAction>,
@@ -108,8 +182,19 @@ impl CardInput {
         })
     }
 
+    fn is_marked(&self) -> bool {
+        if self.picking {
+            self.picked
+        } else {
+            self.selected
+        }
+    }
+
     fn menu(&self) -> Menu {
         let on_action = self.on_action.clone();
+        if let Some(menu) = self.selection_menu {
+            return menu.view(on_action);
+        }
         let clip = Rc::clone(&self.clip);
         Menu::new(
             MENU.map(|(label, _)| MenuItem::item(menu_key(label, &self.clip), label)),
@@ -132,16 +217,23 @@ impl CardInput {
 /// A clip or screenshot in the grid.
 pub struct Card {
     button: ElementRef<Button>,
+    /// Whether the pointer is over it.
+    hovered: bool,
 }
 
 impl Component for Card {
     type Input = CardInput;
-    type Message = ();
+    type Message = bool;
 
     fn create(_: &CardInput, _: &ComponentContext<Self>) -> Self {
         Self {
             button: ElementRef::new(),
+            hovered: false,
         }
+    }
+
+    fn update(&mut self, hovered: bool, _: &ComponentContext<Self>) {
+        self.hovered = hovered;
     }
 
     fn view(&self, input: &CardInput, context: &mut ViewContext<Self>) -> View {
@@ -195,11 +287,57 @@ impl Component for Card {
                     .opacity(SECONDARY_OPACITY)
                     .text_trimming(TextTrimming::CharacterEllipsis),
             ));
+        let [select, pick, pick_range] =
+            [CardAction::Select, CardAction::Pick, CardAction::PickRange]
+                .map(|action| input.action(action));
+        // Clicks don't come with the keys that are held.
+        let click = move || {
+            if is_pressed(VK_SHIFT) {
+                pick_range();
+            } else if is_pressed(VK_CONTROL) {
+                pick();
+            } else {
+                select();
+            }
+        };
+        let open = input.action(CardAction::Open);
+        let double_click = move || {
+            if !is_pressed(VK_SHIFT) && !is_pressed(VK_CONTROL) {
+                open();
+            }
+        };
+        let [check, check_range] =
+            [CardAction::Check, CardAction::PickRange].map(|action| input.action(action));
+        let shows_check = input.picking || input.selected || self.hovered;
+        let check_box = Border::new()
+            .margin(8.0)
+            .padding(Thickness::new(6.0, 0.0, 6.0, 0.0))
+            .corner_radius(CORNER_RADIUS)
+            .horizontal_alignment(HorizontalAlignment::Right)
+            .vertical_alignment(VerticalAlignment::Top)
+            .background(ThemeBrush::SolidBackground)
+            .opacity(if shows_check { 1.0 } else { 0.0 })
+            .is_hit_test_visible(shows_check)
+            .on_preview_key_down(input.on_key(Focus::Favorite))
+            .content(
+                CheckBox::new()
+                    .automation_name(format!("Select {}", input.clip.display_title()))
+                    .min_width(0.0)
+                    .width(20.0)
+                    .is_checked(input.picked)
+                    .on_is_checked_changed(move |_: Option<bool>| {
+                        if is_pressed(VK_SHIFT) {
+                            check_range();
+                        } else {
+                            check();
+                        }
+                    }),
+            );
         let button = Button::new()
             .element_ref(&self.button)
             .style(ButtonStyle::Subtle)
             .automation_name(input.accessible_name())
-            .automation_help_text(if input.selected { "Selected" } else { "" })
+            .automation_help_text(if input.is_marked() { "Selected" } else { "" })
             .padding(0.0)
             // Covers the gap of the button's own invisible border.
             .margin(-1.0)
@@ -207,7 +345,7 @@ impl Component for Card {
             .vertical_alignment(VerticalAlignment::Stretch)
             .horizontal_content_alignment(HorizontalAlignment::Stretch)
             .vertical_content_alignment(VerticalAlignment::Stretch)
-            .on_click(input.action(CardAction::Select))
+            .on_click(click)
             .content(
                 Grid::new()
                     .rows([GridLength::STAR, GridLength::Auto])
@@ -225,8 +363,9 @@ impl Component for Card {
                     )),
             )
             .tooltip(&input.clip.name);
-        let select = input.action(CardAction::Select);
-        let got_focus = input.action(CardAction::Focused);
+        let open_menu = input.action(CardAction::Menu);
+        let [got_focus, pressed] =
+            [CardAction::Focused, CardAction::Pressed].map(|action| input.action(action));
         let lost_focus = input.action(CardAction::Unfocused);
         let favorite_label = if input.favorite {
             "Remove from favorites"
@@ -238,17 +377,25 @@ impl Component for Card {
             .border_brush(ThemeBrush::CardStroke)
             .border_thickness(1.0)
             .corner_radius(CORNER_RADIUS)
-            .on_got_focus(move |_: FocusEventInfo| got_focus())
+            .on_got_focus(move |focus: FocusEventInfo| {
+                if focus.state == ElementFocusState::Pointer {
+                    pressed();
+                } else {
+                    got_focus();
+                }
+            })
+            .on_pointer_entered(context.callback(|_: PointerEventInfo| true))
+            .on_pointer_exited(context.callback(|_: PointerEventInfo| false))
             .on_lost_focus(move |_: FocusEventInfo| lost_focus())
             .on_pointer_pressed(move |pointer: PointerEventInfo| {
                 if pointer.is_right_button_pressed {
-                    select();
+                    open_menu();
                 }
             })
             .content(
                 Grid::new().children((
                     Border::new()
-                        .on_double_tapped(input.action(CardAction::Open))
+                        .on_double_tapped(double_click)
                         .on_preview_key_down(input.on_key(Focus::Card))
                         .content(button),
                     Border::new()
@@ -273,11 +420,12 @@ impl Component for Card {
                                 )
                                 .tooltip(favorite_label),
                         ),
+                    check_box,
                     Border::new()
                         .is_hit_test_visible(false)
                         .margin(-1.0)
                         .border_brush(ThemeBrush::Accent)
-                        .border_thickness(if input.selected { 2.0 } else { 0.0 })
+                        .border_thickness(if input.is_marked() { 2.0 } else { 0.0 })
                         .corner_radius(CORNER_RADIUS),
                 )),
             )
@@ -303,6 +451,9 @@ mod tests {
             duration: None,
             favorite,
             selected: false,
+            picked: false,
+            picking: false,
+            selection_menu: None,
             focus: None,
             on_action: Callback::new(|_| ()),
         }

@@ -2,13 +2,14 @@ use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use library::batch::{Batch, Removal};
 use library::browse::{self, Direction, Filter, Library as Contents, Row};
 use library::clips::Clip;
 use library::session::{self, Change, ClipAction, Session};
 use library::thumbnail::{Cache, LIMIT};
 use windows_reactor::*;
 
-use super::card::{Card, CardAction, CardInput, DETAILS_HEIGHT};
+use super::card::{Card, CardAction, CardInput, DETAILS_HEIGHT, SelectionAction, SelectionMenu};
 use super::dialogs::{self, Dialog, Dialogs};
 use super::keys::Command;
 use super::shell::{Message, PAGE_MARGIN, SECONDARY_OPACITY, Shell};
@@ -23,6 +24,10 @@ const SUBTITLE_SIZE: f64 = 20.0;
 const LIBRARY_GLYPH: &str = "\u{E8F1}";
 const SEARCH_GLYPH: &str = "\u{E721}";
 const WARNING_GLYPH: &str = "\u{E7BA}";
+const SELECT_ALL_GLYPH: &str = "\u{E8B3}";
+const STAR_GLYPH: &str = "\u{E734}";
+const MOVE_GLYPH: &str = "\u{E8DE}";
+const DELETE_GLYPH: &str = "\u{E74D}";
 const ALL_GAMES: &str = "All games";
 
 type ThumbnailCache = Cache<EncodedImage>;
@@ -85,6 +90,8 @@ pub enum Event {
     /// The position chosen in the game filter.
     Game(Option<usize>),
     Card(CardAction),
+    /// The folder to move the selected clips to, or None if the user canceled.
+    Folder(Option<PathBuf>),
     Dialog(dialogs::Event),
 }
 
@@ -95,6 +102,8 @@ pub enum Work {
     LoadThumbnail(Clip),
     /// Show the clip on its own page.
     Open(Clip),
+    /// Ask for the folder in `Event::Folder`.
+    ChooseFolder,
     /// Call `Library::scroll_to`.
     Scroll(f64),
 }
@@ -110,7 +119,11 @@ struct Explanation {
 /// What the library pages show. `Shell` owns it, so it survives changing pages.
 pub struct Library {
     session: Session,
+    /// The clip that most keys act on. `Session` has those selected to be changed together.
     selected: Option<PathBuf>,
+    /// `selected` from before a card was pressed, until it is clicked.
+    before_press: Option<PathBuf>,
+    choosing_folder: bool,
     /// The card that has the keyboard focus.
     focused: Option<PathBuf>,
     /// The card about to take the keyboard focus, and the number of that request.
@@ -141,6 +154,8 @@ impl Library {
         Self {
             session: Session::default(),
             selected: None,
+            before_press: None,
+            choosing_folder: false,
             focused: None,
             focus: None,
             focuses: 0,
@@ -193,6 +208,16 @@ impl Library {
                     None => {}
                 }
             }
+            Event::Session(event @ session::Event::BatchDone(_)) => {
+                let on_card = self.focused.is_some() || self.focus.is_some();
+                self.update(event, &mut work);
+                if !on_card {
+                    // The user went on with something else, such as typing in the search box.
+                    self.focus = None;
+                    work.retain(|work| !matches!(work, Work::Scroll(_)));
+                    self.redraw();
+                }
+            }
             Event::Session(event) => self.update(event, &mut work),
             Event::Viewed(viewport) => {
                 let columns = self.columns();
@@ -233,6 +258,14 @@ impl Library {
             // The list reports no selection while its items are replaced.
             Event::Game(None) => {}
             Event::Card(action) => self.act(action, &mut work),
+            Event::Folder(folder) => {
+                self.choosing_folder = false;
+                self.redraw();
+                if let Some(folder) = folder {
+                    self.start(Batch::Move(folder), &mut work);
+                }
+                work.extend(self.focus_selected());
+            }
             Event::Dialog(event) => {
                 let open = self.dialogs.is_open();
                 if let Some(event) = self.dialogs.handle(event) {
@@ -287,11 +320,40 @@ impl Library {
     fn act(&mut self, action: CardAction, work: &mut Vec<Work>) {
         match action {
             CardAction::Select(path) => {
+                self.clear_selection();
                 if self.selected.as_ref() != Some(&path) {
                     work.extend(self.focus(path));
                 }
             }
+            CardAction::Pick(path) => {
+                let current = self.before_press.take().or(self.selected.clone());
+                self.session.toggle(&path, current.as_deref());
+                work.extend(self.picked(path));
+            }
+            CardAction::PickRange(path) => {
+                let current = self.before_press.take().or(self.selected.clone());
+                self.session.extend(&path, current.as_deref());
+                work.extend(self.picked(path));
+            }
+            CardAction::Check(path) => {
+                self.session.toggle(&path, None);
+                work.extend(self.picked(path));
+            }
+            CardAction::Menu(path) => {
+                if !self.session.selection().contains(&path) {
+                    self.act(CardAction::Select(path), work);
+                } else if self.selected.as_ref() != Some(&path) {
+                    work.extend(self.focus(path));
+                }
+            }
+            CardAction::Selection(action) => self.act_on_selection(action, work),
+            CardAction::Pressed(path) => {
+                let before = self.selected.clone();
+                self.act(CardAction::Focused(path), work);
+                self.before_press = before;
+            }
             CardAction::Focused(path) => {
+                self.before_press = None;
                 self.focused = Some(path.clone());
                 // Windows focuses some other card when the focused one is replaced.
                 if self.focus.as_ref().is_some_and(|(next, _)| *next != path) {
@@ -313,6 +375,7 @@ impl Library {
             CardAction::Key(_) => {}
             CardAction::Open(path) => {
                 if let Some(Some(clip)) = self.find(&path) {
+                    self.session.clear_selection();
                     self.selected = Some(path);
                     self.focus = None;
                     self.restore = Some(self.offset.get());
@@ -346,16 +409,94 @@ impl Library {
         }
     }
 
+    /// Follows a change of the selection at a clip.
+    fn picked(&mut self, path: PathBuf) -> Option<Work> {
+        if self.selected.as_ref() != Some(&path) {
+            return self.focus(path);
+        }
+        self.redraw();
+        None
+    }
+
+    fn clear_selection(&mut self) {
+        if !self.session.selection().is_empty() {
+            self.session.clear_selection();
+            self.redraw();
+        }
+    }
+
+    fn act_on_selection(&mut self, action: SelectionAction, work: &mut Vec<Work>) {
+        match action {
+            SelectionAction::All => {
+                self.session.select_all();
+                self.redraw();
+            }
+            SelectionAction::Clear => {
+                self.clear_selection();
+                work.extend(self.focus_selected());
+            }
+            _ if self.is_busy() || self.session.selection().is_empty() => {}
+            SelectionAction::Favorite => {
+                let clips = self.session.selected_clips();
+                let batch = Batch::favorite(&clips, self.session.favorites());
+                self.start(batch, work);
+            }
+            SelectionAction::Move => {
+                self.choosing_folder = true;
+                self.redraw();
+                work.push(Work::ChooseFolder);
+            }
+            SelectionAction::Delete => {
+                let clips = self.session.selected_clips();
+                let removal = Removal::new(clips, self.session.favorites());
+                self.dialogs.show(Dialog::DeleteSelected(removal));
+            }
+        }
+    }
+
+    fn start(&mut self, batch: Batch, work: &mut Vec<Work>) {
+        let clips = self.session.selected_clips();
+        self.update(session::Event::Batch(batch, clips), work);
+    }
+
+    /// Whether another change to several clips has to wait.
+    fn is_busy(&self) -> bool {
+        self.choosing_folder || self.session.batch().is_some()
+    }
+
     fn key(&mut self, command: Command, work: &mut Vec<Work>) {
         // The selected card may not have the focus yet.
         let requested = self.focus.as_ref().map(|(path, _)| path);
         let current = requested.or(self.focused.as_ref()).cloned();
         let action = match command {
-            Command::Move(direction) => {
+            Command::Move(direction)
+            | Command::Extend(direction)
+            | Command::MoveFocus(direction) => {
                 let from = current.or_else(|| self.selected.clone());
-                work.extend(self.step(from.as_deref(), direction));
+                let Some(to) = self.step(from.as_deref(), direction) else {
+                    return;
+                };
+                match command {
+                    Command::Extend(_) => self.session.extend(&to, from.as_deref()),
+                    Command::Move(_) => self.session.clear_selection(),
+                    _ => {}
+                }
+                work.extend(self.focus(to));
                 return;
             }
+            Command::SelectAll => {
+                return self.act_on_selection(SelectionAction::All, work);
+            }
+            Command::Cancel => {
+                if !self.session.selection().is_empty() {
+                    self.act_on_selection(SelectionAction::Clear, work);
+                }
+                return;
+            }
+            Command::Delete if !self.session.selection().is_empty() => {
+                return self.act_on_selection(SelectionAction::Delete, work);
+            }
+            Command::ToggleSelected => CardAction::Check,
             Command::Open => CardAction::Open,
             Command::Copy => CardAction::Copy,
             Command::Rename => CardAction::Rename,
@@ -364,7 +505,6 @@ impl Library {
             Command::Search
             | Command::Settings
             | Command::Back
-            | Command::Cancel
             | Command::PlayPause
             | Command::Tool(_)
             | Command::Undo
@@ -376,10 +516,10 @@ impl Library {
         }
     }
 
-    /// Moves from a card to the one beside it, or to the first if `from` isn't shown.
-    fn step(&mut self, from: Option<&Path>, direction: Direction) -> Option<Work> {
+    /// The clip beside another, or the first if `from` isn't shown.
+    fn step(&self, from: Option<&Path>, direction: Direction) -> Option<PathBuf> {
         let Some(mut index) = from.and_then(|path| self.position(path)) else {
-            return self.focus(self.shown.first()?.path.clone());
+            return Some(self.shown.first()?.path.clone());
         };
         let groups = self.session.groups().iter();
         let days: Vec<_> = groups.map(|group| group.clips.len()).collect();
@@ -390,7 +530,7 @@ impl Library {
         }
         let (day, index) = browse::step(&days, (day, index), self.columns(), direction)?;
         let index = days[..day].iter().sum::<usize>() + index;
-        self.focus(self.shown[index].path.clone())
+        Some(self.shown[index].path.clone())
     }
 
     /// Selects a clip and gives its card the keyboard focus.
@@ -596,6 +736,8 @@ impl Library {
         let favorites = self.session.favorites().clone();
         let selected = self.selected.clone();
         let focus = self.focus.clone();
+        let selection = self.session.selection().clone();
+        let menu = (selection.len() > 1).then(|| self.selection_menu());
         let on_action = self.on_action.clone();
         let card = move |clip: &Rc<Clip>| {
             let thumbnails = thumbnails.borrow();
@@ -606,6 +748,9 @@ impl Library {
                 duration: thumbnail.and_then(|thumbnail| thumbnail.duration),
                 favorite: browse::is_favorite(&favorites, &clip.path),
                 selected: selected.as_ref() == Some(&clip.path),
+                picked: selection.contains(&clip.path),
+                picking: !selection.is_empty(),
+                selection_menu: menu.filter(|_| selection.contains(&clip.path)),
                 focus: focus
                     .as_ref()
                     .filter(|(path, _)| *path == clip.path)
@@ -745,6 +890,70 @@ impl Library {
                 )
                 .into(),
         )
+    }
+
+    fn selection_menu(&self) -> SelectionMenu {
+        let clips = self.session.selected_clips();
+        SelectionMenu {
+            favorite: match Batch::favorite(&clips, self.session.favorites()) {
+                Batch::Favorite(false) => "Remove from favorites",
+                _ => "Add to favorites",
+            },
+            is_enabled: !self.is_busy(),
+        }
+    }
+
+    /// The text and buttons for the selected clips, or for what is being done to them. None if
+    /// there is neither.
+    pub fn selection_bar(&self, on_action: Callback<CardAction>) -> Option<(String, View)> {
+        let selected = self.session.selection().len();
+        let text = match self.session.batch() {
+            Some(progress) => progress.to_owned(),
+            None if selected == 0 => return None,
+            None => format!("{selected} selected"),
+        };
+        let run = move |action| {
+            let on_action = on_action.clone();
+            move || on_action.call(CardAction::Selection(action))
+        };
+        let menu = self.selection_menu();
+        let can_change = menu.is_enabled && selected > 0;
+        let button = |glyph, label: &str, action, is_enabled| {
+            Button::new()
+                .automation_name(label)
+                .is_enabled(is_enabled)
+                .on_click(run(action))
+                .content(FontIcon::new().glyph(glyph).font_size(16.0))
+                .tooltip(label)
+        };
+        let glyph = |action| match action {
+            SelectionAction::Move => MOVE_GLYPH,
+            SelectionAction::Favorite => STAR_GLYPH,
+            _ => DELETE_GLYPH,
+        };
+        let mut buttons = vec![button(
+            SELECT_ALL_GLYPH,
+            "Select all",
+            SelectionAction::All,
+            true,
+        )];
+        buttons.extend(
+            menu.items()
+                .map(|(label, action)| button(glyph(action), label, action, can_change)),
+        );
+        buttons.push(
+            Button::new()
+                .content("Clear")
+                .automation_name("Clear selection")
+                .is_enabled(selected > 0)
+                .on_click(run(SelectionAction::Clear))
+                .into(),
+        );
+        let buttons = StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(8.0)
+            .children(buttons);
+        Some((text, buttons.into()))
     }
 
     pub fn page(&self, screenshots_only: bool) -> View {
@@ -1404,6 +1613,136 @@ mod tests {
         assert_eq!(focused(&library), None);
         library.handle(Event::Card(CardAction::Focused(path("a.png"))));
         assert_eq!(library.selected, Some(path("a.png")));
+    }
+
+    fn picked(library: &Library) -> Vec<String> {
+        let clips = library.session.selected_clips().into_iter();
+        clips.map(|clip| clip.name).collect()
+    }
+
+    fn four() -> Library {
+        let clips = ["a.png", "b.png", "c.png", "d.png"].iter().zip(1..);
+        on_screen(clips.map(|(name, i)| clip(name, i)).collect())
+    }
+
+    /// Clicks a card with Ctrl or Shift, which first gives it the focus.
+    fn click(library: &mut Library, name: &str, action: fn(PathBuf) -> CardAction) {
+        library.handle(Event::Card(CardAction::Pressed(path(name))));
+        library.handle(Event::Card(action(path(name))));
+    }
+
+    #[test]
+    fn ctrl_and_shift_clicks_start_at_the_card_selected_before() {
+        let mut library = four();
+        library.handle(Event::Card(CardAction::Select(path("a.png"))));
+        click(&mut library, "c.png", CardAction::Pick);
+        assert_eq!(picked(&library), ["a.png", "c.png"]);
+        click(&mut library, "a.png", CardAction::Pick);
+        assert_eq!(picked(&library), ["c.png"]);
+
+        let mut library = four();
+        library.handle(Event::Card(CardAction::Select(path("b.png"))));
+        click(&mut library, "d.png", CardAction::PickRange);
+        assert_eq!(picked(&library), ["b.png", "c.png", "d.png"]);
+        click(&mut library, "a.png", CardAction::PickRange);
+        assert_eq!(picked(&library), ["a.png", "b.png"]);
+
+        // A card that has the focus already isn't added with the one from before.
+        let mut library = four();
+        library.handle(Event::Card(CardAction::Focused(path("a.png"))));
+        library.handle(Event::Card(CardAction::Focused(path("b.png"))));
+        library.handle(Event::Card(CardAction::Pick(path("b.png"))));
+        assert_eq!(picked(&library), ["b.png"]);
+    }
+
+    #[test]
+    fn a_check_box_selects_only_its_own_clip() {
+        let mut library = four();
+        library.handle(Event::Card(CardAction::Select(path("a.png"))));
+        click(&mut library, "c.png", CardAction::Check);
+        assert_eq!(picked(&library), ["c.png"]);
+        assert_eq!(library.selected, Some(path("c.png")));
+    }
+
+    #[test]
+    fn keys_select_ranges_and_single_clips() {
+        let mut library = four();
+        key(&mut library, "a.png", Command::Extend(Direction::Next));
+        key(&mut library, "b.png", Command::Extend(Direction::Next));
+        assert_eq!(picked(&library), ["a.png", "b.png", "c.png"]);
+        key(&mut library, "c.png", Command::Extend(Direction::Previous));
+        assert_eq!(picked(&library), ["a.png", "b.png"]);
+        key(&mut library, "b.png", Command::MoveFocus(Direction::Next));
+        key(&mut library, "c.png", Command::MoveFocus(Direction::Next));
+        key(&mut library, "d.png", Command::ToggleSelected);
+        assert_eq!(picked(&library), ["a.png", "b.png", "d.png"]);
+        key(&mut library, "d.png", Command::SelectAll);
+        assert_eq!(picked(&library).len(), 4);
+        key(&mut library, "d.png", Command::Cancel);
+        assert_eq!(picked(&library), [""; 0]);
+        key(&mut library, "d.png", Command::SelectAll);
+        key(&mut library, "d.png", Command::Move(Direction::Previous));
+        assert_eq!(picked(&library), [""; 0]);
+    }
+
+    #[test]
+    fn a_menu_opened_outside_the_selection_ends_it() {
+        let mut library = four();
+        library.handle(Event::Card(CardAction::Select(path("a.png"))));
+        click(&mut library, "b.png", CardAction::Pick);
+        library.handle(Event::Card(CardAction::Menu(path("a.png"))));
+        assert_eq!(picked(&library), ["a.png", "b.png"]);
+        library.handle(Event::Card(CardAction::Menu(path("d.png"))));
+        assert_eq!(picked(&library), [""; 0]);
+        assert_eq!(library.selected, Some(path("d.png")));
+    }
+
+    #[test]
+    fn a_folder_is_asked_for_once_and_moves_what_is_selected_by_then() {
+        let mut library = four();
+        library.handle(Event::Card(CardAction::Selection(SelectionAction::All)));
+        let ask = || Event::Card(CardAction::Selection(SelectionAction::Move));
+        assert_eq!(library.handle(ask()), [Work::ChooseFolder]);
+        assert_eq!(library.handle(ask()), []);
+        assert_eq!(library.handle(Event::Folder(None)), []);
+        assert_eq!(library.handle(ask()), [Work::ChooseFolder]);
+        let next = refresh(&mut library);
+        let left = vec![clip("a.png", 1), clip("c.png", 3)];
+        library.handle(scanned(next, left.clone(), &[]));
+        let moving = Batch::Move("other".into());
+        assert_eq!(
+            library.handle(Event::Folder(Some("other".into()))),
+            [Work::Session(session::Work::Batch(moving, left))]
+        );
+        assert!(library.is_busy());
+        assert_eq!(library.handle(ask()), []);
+    }
+
+    #[test]
+    fn deleting_the_selection_asks_once_and_takes_the_focus_only_from_a_card() {
+        for on_card in [true, false] {
+            let mut library = four();
+            key(&mut library, "a.png", Command::Extend(Direction::Next));
+            key(&mut library, "b.png", Command::Delete);
+            assert!(library.dialogs.is_open());
+            let confirm = dialogs::Event::Closed(ContentDialogResult::Primary);
+            let work = library.handle(Event::Dialog(confirm));
+            let [Work::Session(session::Work::Batch(batch, clips))] = work.as_slice() else {
+                panic!("the clips are deleted");
+            };
+            assert_eq!(clips.len(), 2);
+            // The files don't exist, so this only makes a report.
+            let mut report = library::batch::run(batch.clone(), clips);
+            report.done = clips.iter().map(|clip| clip.path.clone()).collect();
+            library.handle(Event::Card(CardAction::Focused(path("b.png"))));
+            if !on_card {
+                library.handle(Event::Card(CardAction::Unfocused(path("b.png"))));
+            }
+            library.handle(Event::Session(session::Event::BatchDone(report)));
+            assert_eq!(shown(&library), ["c.png", "d.png"]);
+            assert_eq!(library.selected, Some(path("c.png")));
+            assert_eq!(focused(&library), on_card.then(|| path("c.png")));
+        }
     }
 
     #[test]

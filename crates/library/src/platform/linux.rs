@@ -78,6 +78,20 @@ pub fn recycle(path: &Path) -> io::Result<()> {
     checked(Command::new("gio").arg("trash").arg("--").arg(path))
 }
 
+/// Renames a file, but never over another one. The error's kind is `CrossesDevices` if the file has
+/// to be copied instead.
+pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    // Unlike `rename`, this fails if the name is taken.
+    std::fs::hard_link(from, to).map_err(|e| match e.kind() {
+        // Some file systems have no hard links.
+        io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported => {
+            io::ErrorKind::CrossesDevices.into()
+        }
+        _ => e,
+    })?;
+    std::fs::remove_file(from).inspect_err(|_| _ = std::fs::remove_file(to))
+}
+
 pub fn copy_to_clipboard(path: &Path) -> io::Result<()> {
     let uri = url::Url::from_file_path(std::fs::canonicalize(path)?)
         .map_err(|()| io::Error::other("invalid file path"))?;

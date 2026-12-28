@@ -8,14 +8,17 @@ use std::{io, panic, thread};
 use adw::prelude::*;
 use gtk::glib::{self, clone};
 use gtk::{accessible, gdk, gio};
+use library::batch::{Batch, Removal};
 use library::browse::{Filter, Library as Contents};
 use library::recorder::{self, RecorderState, query_status};
 use library::session::{self, Change, ClipAction, Event, Session, Work};
 use library::{clips, platform};
 
-use super::card::menu_actions;
+use super::card::{
+    DELETE_SELECTION, FAVORITE_SELECTION, MOVE_SELECTION, favorite_label, menu_actions,
+};
 use super::dialogs::{self, RenameDialog};
-use super::library::LibraryPage;
+use super::library::{LibraryPage, Select};
 use super::notices::{Errors, Key};
 use super::recorder::{CommandButtons, Commands, Recorder, capture_label};
 use super::settings::{Settings, SettingsPage};
@@ -23,6 +26,8 @@ use super::{APP_NAME, REPOSITORY};
 
 const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 const NARROW_WIDTH: f64 = 600.0;
+const SELECT_ALL: &str = "select-all";
+const CLEAR_SELECTION: &str = "clear-selection";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
@@ -133,6 +138,68 @@ impl State {
     }
 }
 
+/// The bar for the selected clips. It is at the bottom, so that the clips stay where they are.
+struct SelectionBar {
+    bar: gtk::ActionBar,
+    label: gtk::Label,
+    favorite: gtk::Button,
+}
+
+impl SelectionBar {
+    fn new() -> Self {
+        let bar = gtk::ActionBar::builder().revealed(false).build();
+        let button = |icon: &str, label: &str, action: &str| {
+            let button = gtk::Button::builder()
+                .icon_name(icon)
+                .tooltip_text(label)
+                .action_name(format!("win.{action}"))
+                // The card keeps the focus, also when the bar goes away.
+                .focus_on_click(false)
+                .build();
+            button.update_property(&[accessible::Property::Label(label)]);
+            button
+        };
+        let label = gtk::Label::builder()
+            .accessible_role(gtk::AccessibleRole::Status)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .build();
+        bar.pack_start(&button(
+            "window-close-symbolic",
+            "Clear Selection",
+            CLEAR_SELECTION,
+        ));
+        bar.pack_start(&label);
+        let favorite = button("star-new-symbolic", "", FAVORITE_SELECTION);
+        bar.pack_end(&button(
+            "user-trash-symbolic",
+            "Move to Trash",
+            DELETE_SELECTION,
+        ));
+        bar.pack_end(&button(
+            "folder-symbolic",
+            "Move to Folder…",
+            MOVE_SELECTION,
+        ));
+        bar.pack_end(&favorite);
+        bar.pack_end(&button(
+            "edit-select-all-symbolic",
+            "Select All",
+            SELECT_ALL,
+        ));
+        let escape = gtk::ShortcutController::new();
+        escape.add_shortcut(gtk::Shortcut::new(
+            gtk::ShortcutTrigger::parse_string("Escape"),
+            Some(gtk::NamedAction::new(&format!("win.{CLEAR_SELECTION}"))),
+        ));
+        bar.add_controller(escape);
+        Self {
+            bar,
+            label,
+            favorite,
+        }
+    }
+}
+
 pub struct Window {
     window: adw::ApplicationWindow,
     split: adw::NavigationSplitView,
@@ -152,6 +219,8 @@ pub struct Window {
     toasts: adw::ToastOverlay,
     pages: gtk::Stack,
     library: Rc<LibraryPage>,
+    selection: SelectionBar,
+    choosing_folder: Cell<bool>,
     settings: SettingsPage,
     header_commands: CommandButtons,
     /// Takes the place of `header_commands` in a narrow window.
@@ -224,7 +293,12 @@ impl Window {
         pages.add_child(library.widget());
         pages.add_child(settings.widget());
         let toasts = adw::ToastOverlay::new();
-        toasts.set_child(Some(&pages));
+        let selection = SelectionBar::new();
+        let page_and_bar = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        pages.set_vexpand(true);
+        page_and_bar.append(&pages);
+        page_and_bar.append(&selection.bar);
+        toasts.set_child(Some(&page_and_bar));
         let banners = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let toolbar = adw::ToolbarView::builder()
             .content(&toasts)
@@ -276,6 +350,8 @@ impl Window {
             toasts,
             pages,
             library,
+            selection,
+            choosing_folder: Cell::new(false),
             settings,
             header_commands,
             bottom_commands,
@@ -440,6 +516,21 @@ impl Window {
             self,
             move |action, path| this.act(action, path)
         ));
+        self.library.connect_select(clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |change| this.select(change)
+        ));
+        self.add_action(SELECT_ALL, None, |this, _| this.select(Select::All));
+        self.add_action(CLEAR_SELECTION, None, |this, _| {
+            this.select(Select::Clear);
+            this.library.focus_selected();
+        });
+        self.add_action(FAVORITE_SELECTION, None, |this, _| {
+            this.favorite_selection()
+        });
+        self.add_action(MOVE_SELECTION, None, |this, _| this.move_selection());
+        self.add_action(DELETE_SELECTION, None, |this, _| this.delete_selection());
         for (action, name) in menu_actions() {
             let path = PathBuf::static_variant_type();
             self.add_action(&name, Some(&path), move |this, path| {
@@ -575,7 +666,120 @@ impl Window {
             ClipAction::Copy => self.copy(path),
             ClipAction::Favorite => self.library_event(Event::Favorite(path)),
             ClipAction::Rename | ClipAction::Delete => self.ask(action, path),
+            ClipAction::Move => unreachable!("only the selection is moved"),
         }
+    }
+
+    fn select(&self, change: Select) {
+        let mut state = self.state.borrow_mut();
+        let session = &mut state.session;
+        match change {
+            Select::Toggle(path, current) => session.toggle(&path, current.as_deref()),
+            Select::Extend(path, current) => session.extend(&path, current.as_deref()),
+            Select::All => session.select_all(),
+            Select::Clear => session.clear_selection(),
+        }
+        drop(state);
+        self.show_library(&[Change::Shown]);
+    }
+
+    fn favorite_selection(self: &Rc<Self>) {
+        let state = self.state.borrow();
+        let clips = state.session.selected_clips();
+        let batch = Batch::favorite(&clips, state.session.favorites());
+        drop(state);
+        self.library_event(Event::Batch(batch, clips));
+    }
+
+    fn delete_selection(self: &Rc<Self>) {
+        let state = self.state.borrow();
+        let clips = state.session.selected_clips();
+        let removal = Removal::new(clips, state.session.favorites());
+        drop(state);
+        let delete = clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |removal: &Removal| {
+                this.library_event(Event::Batch(removal.batch(), removal.clips()));
+            }
+        );
+        self.show_card_dialog(&dialogs::delete_selected(removal, delete));
+    }
+
+    fn move_selection(self: &Rc<Self>) {
+        if self.has_dialog() || self.choosing_folder.replace(true) {
+            return;
+        }
+        self.show_selection();
+        let dialog = gtk::FileDialog::builder()
+            .title("Move to Folder")
+            .accept_label("Move")
+            .build();
+        let folder = dialog.select_folder_future(Some(&self.window));
+        let this = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let folder = folder.await;
+            let Some(this) = this.upgrade() else {
+                return;
+            };
+            this.choosing_folder.set(false);
+            this.show_selection();
+            let folder = match folder {
+                Ok(folder) => folder.path().ok_or("it has no local path".to_string()),
+                Err(e) if e.matches(gtk::DialogError::Dismissed) => return,
+                Err(e) => Err(e.message().to_string()),
+            };
+            match folder {
+                Ok(folder) => {
+                    let clips = this.state.borrow().session.selected_clips();
+                    this.library_event(Event::Batch(Batch::Move(folder), clips));
+                }
+                Err(e) => {
+                    let error = format!("Couldn't use the folder: {e}");
+                    this.show_error(Key::Clip(ClipAction::Move), &error);
+                }
+            }
+        });
+    }
+
+    /// Shows what can be done with the selected clips, or what is being done.
+    fn show_selection(&self) {
+        let state = self.state.borrow();
+        let session = &state.session;
+        let count = session.selection().len();
+        let batch = session.batch().map(String::from);
+        let favorites = matches!(
+            Batch::favorite(&session.selected_clips(), session.favorites()),
+            Batch::Favorite(false)
+        );
+        let on_library = state.navigation.page != Page::Settings;
+        drop(state);
+        let ready = count > 0 && batch.is_none() && !self.choosing_folder.get();
+        for name in [FAVORITE_SELECTION, MOVE_SELECTION, DELETE_SELECTION] {
+            let action = self.window.lookup_action(name);
+            if let Some(action) = action.and_downcast::<gio::SimpleAction>() {
+                action.set_enabled(ready);
+            }
+        }
+        let SelectionBar {
+            bar,
+            label,
+            favorite,
+        } = &self.selection;
+        bar.set_revealed(on_library && (count > 0 || batch.is_some()));
+        if count == 0 && batch.is_none() {
+            // The text stays while the bar goes away.
+            return;
+        }
+        label.set_label(&batch.unwrap_or_else(|| format!("{count} Selected")));
+        let text = favorite_label(favorites && count > 0);
+        favorite.set_icon_name(if favorites && count > 0 {
+            "starred-symbolic"
+        } else {
+            "star-new-symbolic"
+        });
+        favorite.set_tooltip_text(Some(text));
+        favorite.update_property(&[accessible::Property::Label(text)]);
     }
 
     /// Unlike `Work::Copy`, this needs no other program.
@@ -627,12 +831,17 @@ impl Window {
             );
             dialogs::delete(&clip.display_title(), delete)
         };
+        self.show_card_dialog(&dialog);
+    }
+
+    /// Opens a dialog that gives the focus back to the selected card.
+    fn show_card_dialog(self: &Rc<Self>, dialog: &adw::AlertDialog) {
         dialog.connect_closed(clone!(
             #[weak(rename_to = this)]
             self,
             move |_| this.library.focus_selected()
         ));
-        self.show_dialog(&dialog);
+        self.show_dialog(dialog);
     }
 
     /// Tells the result of a rename in its dialog, or in the window once that is closed.
@@ -687,6 +896,7 @@ impl Window {
             Work::Notify(action, path, result) => {
                 self.finish(Key::Clip(action), Some(&path), result);
             }
+            Work::NotifyBatch(action, result) => self.finish(Key::Clip(action), None, result),
             work => self.in_background(
                 || session::run(work).expect("all other work has a result"),
                 |this, event| this.library_event(event),
@@ -725,6 +935,7 @@ impl Window {
             }
         }
         self.show_game_filter();
+        self.show_selection();
     }
 
     fn show_game_filter(&self) {
@@ -883,6 +1094,7 @@ impl Window {
         self.show_title();
         self.show_commands();
         self.show_game_filter();
+        self.show_selection();
     }
 
     fn show_selected_row(&self) {
@@ -1051,7 +1263,24 @@ fn shortcuts() -> gtk::ShortcutsWindow {
         ("<Shift>F10", "Open Menu"),
         ("Left Right Up Down", "Select Another"),
     ];
-    for (title, shortcuts) in [("General", &general[..]), ("Selected Clip", &selected)] {
+    let several = [
+        ("<Control>a", "Select All"),
+        (
+            "<Shift>Left <Shift>Right <Shift>Up <Shift>Down",
+            "Select a Range",
+        ),
+        (
+            "<Control>Left <Control>Right <Control>Up <Control>Down",
+            "Move Without Selecting",
+        ),
+        ("<Control>space", "Add or Remove"),
+        ("Escape", "Clear Selection"),
+    ];
+    for (title, shortcuts) in [
+        ("General", &general[..]),
+        ("Selected Clip", &selected),
+        ("Several Clips", &several),
+    ] {
         let group = gtk::ShortcutsGroup::builder().title(title).build();
         for (accelerator, title) in shortcuts {
             let shortcut = gtk::ShortcutsShortcut::builder()
