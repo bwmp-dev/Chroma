@@ -80,8 +80,13 @@ impl Button {
     }
 }
 
-/// The buttons, the wider one, the gaps between groups and the padding.
-const WIDTH: u32 = 34 * BUTTONS.len() as u32 + 44 + 3 * 9 + 2 * 5;
+/// The width of the button that also shows its name.
+fn named_width(destination: Destination) -> u32 {
+    match destination {
+        Copy | Save => 78,
+        Upload => 92,
+    }
+}
 
 pub struct Toolbar {
     pub bounds: Rect,
@@ -98,11 +103,14 @@ impl Toolbar {
         destination: Destination,
         flip: bool,
     ) -> Self {
+        let named = named_width(destination);
+        // The buttons, the gaps between groups and the padding.
+        let width = 34 * (BUTTONS.len() as u32 - 1) + named + 3 * 9 + 2 * 5;
         let scale = scale
-            .min(monitor.width() as f32 / (WIDTH + 21) as f32)
+            .min(monitor.width() as f32 / (width + 21) as f32)
             .min(monitor.height() as f32 / 64.);
         let px = |n: u32| (n as f32 * scale).round() as u32;
-        let width = px(WIDTH);
+        let width = px(width);
         let height = px(44);
         let gap = px(12);
         let center = region.left + region.width() / 2;
@@ -128,7 +136,7 @@ impl Toolbar {
                 offset += 9;
             }
             let w = if button == Export(destination) {
-                78
+                named
             } else {
                 34
             };
@@ -154,6 +162,7 @@ impl Toolbar {
 
 #[cfg(test)]
 mod tests {
+    use super::super::raster::Canvas;
     use super::*;
     #[test]
     fn toolbar_stays_inside_the_active_monitor_and_hitboxes_match() {
@@ -167,7 +176,7 @@ mod tests {
                 Rect::at(monitor.left + 1, monitor.bottom - 110, 60, 100),
                 monitor,
             ] {
-                let bar = Toolbar::new(region, monitor, scale, Copy, false);
+                let bar = Toolbar::new(region, monitor, scale, Upload, false);
                 assert_eq!(bar.bounds.intersection(monitor), Some(bar.bounds));
                 for (button, r) in &bar.buttons {
                     assert_eq!(r.intersection(bar.bounds), Some(*r));
@@ -187,6 +196,23 @@ mod tests {
                     assert!(bar.above);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_names_of_destinations_fit_their_buttons() {
+        let font = ab_glyph::FontRef::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT).unwrap();
+        let area = Rect::at(0, 0, 1, 1);
+        let canvas = Canvas {
+            pixels: &mut [0],
+            bounds: area,
+            clip: area,
+            font: &font,
+        };
+        for destination in [Copy, Save, Upload] {
+            let name = format!("{destination:?}");
+            let end = 33 + canvas.measure(&name, 17.5);
+            assert!(end <= named_width(destination), "{name} ends at {end}");
         }
     }
 
