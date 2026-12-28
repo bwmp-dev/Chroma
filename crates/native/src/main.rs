@@ -12,6 +12,8 @@ mod windows {
     mod library;
     mod settings;
     pub mod shell;
+    #[expect(dead_code, reason = "used by the detail page, which is built next")]
+    mod surface;
 }
 
 #[cfg(windows)]
