@@ -9,6 +9,8 @@ pub enum Button {
     Color,
     Undo,
     Export(Destination),
+    #[cfg(windows)]
+    CopyText,
     Cancel,
 }
 
@@ -16,7 +18,7 @@ use Button::{Cancel, Color, Export, Undo};
 use Destination::{Copy, Save, Upload};
 use Tool::{Arrow, Box, Highlight, Move, Pen, Redact, Text};
 
-const BUTTONS: [Button; 13] = [
+const BUTTONS: [Button; 13 + cfg!(windows) as usize] = [
     Button::Tool(Move),
     Button::Tool(Pen),
     Button::Tool(Arrow),
@@ -29,8 +31,12 @@ const BUTTONS: [Button; 13] = [
     Export(Copy),
     Export(Save),
     Export(Upload),
+    #[cfg(windows)]
+    Button::CopyText,
     Cancel,
 ];
+
+const BAR_WIDTH: u32 = 81 + 34 * BUTTONS.len() as u32;
 
 impl Button {
     pub fn label(self) -> &'static str {
@@ -47,12 +53,21 @@ impl Button {
             Export(Copy) => "Copy    Ctrl+C",
             Export(Save) => "Save PNG    Ctrl+S",
             Export(Upload) => "Upload to twink.forsale    Ctrl+U",
+            #[cfg(windows)]
+            Self::CopyText => "Copy text    Ctrl+T",
             Cancel => "Cancel    Esc",
         }
     }
 
     // Order in the Lucide icon strip, excluding the live color swatch.
     pub fn icon(self) -> Option<usize> {
+        #[cfg(windows)]
+        match self {
+            // The last icon, so the others keep their place where this button is missing.
+            Self::CopyText => return Some(12),
+            Cancel => return Some(11),
+            _ => {}
+        }
         let index = BUTTONS.iter().position(|b| *b == self)?;
         match index {
             7 => None,
@@ -78,10 +93,10 @@ impl Toolbar {
         flip: bool,
     ) -> Self {
         let scale = scale
-            .min(monitor.width() as f32 / 544.)
+            .min(monitor.width() as f32 / (BAR_WIDTH + 21) as f32)
             .min(monitor.height() as f32 / 64.);
         let px = |n: u32| (n as f32 * scale).round() as u32;
-        let width = px(523);
+        let width = px(BAR_WIDTH);
         let height = px(44);
         let gap = px(12);
         let center = region.left + region.width() / 2;

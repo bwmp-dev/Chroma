@@ -18,6 +18,8 @@ pub enum Destination {
 
 pub enum Event {
     Uploaded(Result<String>, image::RgbaImage),
+    #[cfg(windows)]
+    TextRead(Result<Option<String>>),
 }
 
 pub fn show_error(error: &anyhow::Error) {
@@ -178,6 +180,34 @@ impl App {
         Ok(())
     }
 
+    #[cfg(windows)]
+    fn begin_text(&mut self, image: image::RgbaImage) -> Result<()> {
+        drop(self.lock.take());
+        let proxy = self.proxy.clone();
+        std::thread::Builder::new()
+            .name("screenshot-text".into())
+            .spawn(move || {
+                let _ = proxy.send_event(Event::TextRead(crate::text::read(&image)));
+            })
+            .context("Could not start reading text.")?;
+        self.working = true;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn text_read(&mut self, result: Result<Option<String>>) -> Result<()> {
+        if let Some(text) = result? {
+            return self.copy_text(text).context("Could not copy the text.");
+        }
+        rfd::MessageDialog::new()
+            .set_title("Chroma — Copy text")
+            .set_description(
+                "No text was found in the selected area. Your clipboard hasn't changed.",
+            )
+            .show();
+        Ok(())
+    }
+
     fn copy_text(&mut self, text: String) -> Result<()> {
         #[cfg(target_os = "linux")]
         {
@@ -264,6 +294,8 @@ impl ApplicationHandler<Event> for App {
         self.working = false;
         let result = match event {
             Event::Uploaded(result, image) => self.uploaded(result, image),
+            #[cfg(windows)]
+            Event::TextRead(result) => self.text_read(result),
         };
         self.complete(event_loop, result);
     }
@@ -289,6 +321,12 @@ impl ApplicationHandler<Event> for App {
                 let image = overlay.output()?;
                 drop(overlay);
                 self.export(destination, image)
+            }
+            #[cfg(windows)]
+            Action::CopyText => {
+                let image = overlay.output()?;
+                drop(overlay);
+                self.begin_text(image)
             }
             Action::Continue | Action::Cancel => Ok(()),
         });
