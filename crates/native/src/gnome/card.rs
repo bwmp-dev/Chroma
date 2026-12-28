@@ -53,6 +53,42 @@ pub fn menu(path: &Path) -> gio::Menu {
     menu
 }
 
+pub const FAVORITE_SELECTION: &str = "selection-favorite";
+pub const MOVE_SELECTION: &str = "selection-move";
+pub const DELETE_SELECTION: &str = "selection-delete";
+
+/// The menu of all selected clips.
+pub fn selection_menu(all_favorites: bool) -> gio::Menu {
+    let favorite = favorite_label(all_favorites);
+    let menu = gio::Menu::new();
+    for items in [
+        &[
+            (favorite, FAVORITE_SELECTION, None),
+            ("Move to Folder…", MOVE_SELECTION, None),
+        ][..],
+        &[("Move to Trash", DELETE_SELECTION, Some("Delete"))],
+    ] {
+        let section = gio::Menu::new();
+        for (label, name, key) in items {
+            let item = gio::MenuItem::new(Some(label), Some(&format!("win.{name}")));
+            if let Some(key) = key {
+                item.set_attribute_value("accel", Some(&key.to_variant()));
+            }
+            section.append_item(&item);
+        }
+        menu.append_section(None, &section);
+    }
+    menu
+}
+
+pub fn favorite_label(favorite: bool) -> &'static str {
+    if favorite {
+        "Remove from Favorites"
+    } else {
+        "Add to Favorites"
+    }
+}
+
 fn accessible_name(clip: &Clip) -> String {
     let kind = if clip.screenshot() {
         "screenshot"
@@ -73,10 +109,26 @@ fn details(clip: &Clip, duration: Option<f64>) -> String {
 /// What the user does to a card, with its clip at that time.
 pub enum Event {
     Focused,
+    /// A click with neither Shift nor Ctrl.
+    Click,
+    /// A click with Ctrl, or with Shift for a range.
+    Pick {
+        range: bool,
+    },
+    /// A click on the check box, with Shift for a range.
+    Check {
+        range: bool,
+    },
     Favorite,
     Open,
     /// Open the menu here, in the coordinates of `Card::widget`.
     Menu(f64, f64),
+}
+
+/// Whether a click with these keys held picks a card, and then whether it picks a range.
+fn pick(held: gdk::ModifierType) -> Option<bool> {
+    let range = held.contains(gdk::ModifierType::SHIFT_MASK);
+    (range || held.contains(gdk::ModifierType::CONTROL_MASK)).then_some(range)
 }
 
 /// A clip or screenshot in the grid. The list reuses cards for other clips.
@@ -88,6 +140,12 @@ pub struct Card {
     title: gtk::Label,
     details: gtk::Label,
     favorite: gtk::Button,
+    check: gtk::CheckButton,
+    /// What the check box shows, unless the user just clicked it.
+    picked: Cell<bool>,
+    /// Whether the check box is there without the pointer.
+    shows_check: Cell<bool>,
+    pointer: gtk::EventControllerMotion,
     clip: RefCell<Option<Clip>>,
     /// Whether the button shows the clip as a favorite, once it does.
     is_favorite: Cell<Option<bool>>,
@@ -148,6 +206,17 @@ impl Card {
             .build();
         let root = gtk::Overlay::builder().child(&face).visible(false).build();
         root.add_overlay(&favorite);
+        // The keyboard has Ctrl+Space instead.
+        let check = gtk::CheckButton::builder()
+            .css_classes(["selection-mode", "osd"])
+            .halign(gtk::Align::Start)
+            .valign(gtk::Align::Start)
+            .margin_top(6)
+            .margin_start(6)
+            .focusable(false)
+            .visible(false)
+            .build();
+        root.add_overlay(&check);
 
         let card = Rc::new(Self {
             root,
@@ -157,6 +226,10 @@ impl Card {
             title,
             details,
             favorite,
+            check,
+            picked: Cell::default(),
+            shows_check: Cell::default(),
+            pointer: gtk::EventControllerMotion::new(),
             clip: RefCell::default(),
             is_favorite: Cell::default(),
         });
@@ -192,14 +265,52 @@ impl Card {
             self.face,
             #[strong]
             send,
-            move |_, presses, _, _| {
+            move |click, presses, _, _| {
+                let picks = pick(click.current_event_state());
+                if let Some(range) = picks {
+                    // Before the focus makes this card the current one.
+                    send(Event::Pick { range });
+                }
                 face.grab_focus();
-                if presses == 2 {
+                if presses == 2 && picks.is_none() {
                     send(Event::Open);
                 }
             }
         ));
+        // Not when it is pressed, which may also open the menu of the selection by touch.
+        click.connect_released({
+            let send = send.clone();
+            move |click, _, _, _| {
+                if pick(click.current_event_state()).is_none() {
+                    send(Event::Click);
+                }
+            }
+        });
         self.face.add_controller(click);
+        self.check.connect_toggled(clone!(
+            #[weak(rename_to = this)]
+            self,
+            #[strong]
+            send,
+            move |check| {
+                if check.is_active() == this.picked.get() {
+                    return;
+                }
+                let keyboard = check
+                    .display()
+                    .default_seat()
+                    .and_then(|seat| seat.keyboard());
+                let held = keyboard.map(|keyboard| keyboard.modifier_state());
+                let range = held.is_some_and(|held| held.contains(gdk::ModifierType::SHIFT_MASK));
+                send(Event::Check { range });
+            }
+        ));
+        self.pointer.connect_contains_pointer_notify(clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| this.show_check()
+        ));
+        self.root.add_controller(self.pointer.clone());
         let secondary = gtk::GestureClick::builder()
             .button(gdk::BUTTON_SECONDARY)
             .build();
@@ -250,6 +361,9 @@ impl Card {
         let name = accessible_name(clip);
         self.face
             .update_property(&[accessible::Property::Label(&name)]);
+        let name = format!("Select {}", clip.display_title());
+        self.check
+            .update_property(&[accessible::Property::Label(&name)]);
         self.clip.replace(Some(clip.clone()));
         self.is_favorite.take();
     }
@@ -288,22 +402,18 @@ impl Card {
             return;
         }
         let title = clip.display_title();
-        let (icon, tooltip, name) = if favorite {
-            (
-                "starred-symbolic",
-                "Remove from Favorites",
-                format!("Remove {title} from favorites"),
-            )
+        let (icon, name) = if favorite {
+            ("starred-symbolic", format!("Remove {title} from favorites"))
         } else {
             (
                 // The outlined star is too faint on a picture.
                 "star-new-symbolic",
-                "Add to Favorites",
                 format!("Add {title} to favorites"),
             )
         };
         self.favorite.set_icon_name(icon);
-        self.favorite.set_tooltip_text(Some(tooltip));
+        self.favorite
+            .set_tooltip_text(Some(favorite_label(favorite)));
         self.favorite
             .update_property(&[accessible::Property::Label(&name)]);
     }
@@ -331,6 +441,19 @@ impl Card {
             self.face.unset_state_flags(gtk::StateFlags::SELECTED);
             self.face.remove_css_class("view");
         }
+    }
+
+    /// Shows whether the clip is among the selected ones, and the check box also if it isn't.
+    pub fn show_picked(&self, picked: bool, shows_check: bool) {
+        self.picked.set(picked);
+        self.check.set_active(picked);
+        self.shows_check.set(shows_check);
+        self.show_check();
+    }
+
+    fn show_check(&self) {
+        self.check
+            .set_visible(self.shows_check.get() || self.pointer.contains_pointer());
     }
 
     pub fn grab_focus(&self) -> bool {

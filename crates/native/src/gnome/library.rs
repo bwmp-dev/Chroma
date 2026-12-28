@@ -9,12 +9,13 @@ use gtk::glib::{self, BoxedAnyObject, Propagation, clone};
 use gtk::{gdk, gio, graphene};
 use library::browse::{self, Filter, Library as Contents, Row};
 use library::clips::Clip;
+use library::selection::Selection;
 use library::session::{Change, ClipAction, Session};
 use library::thumbnail::{self, Cache};
 
 use super::card::{self, Card};
 use super::games::GameFilter;
-use super::keys::{Command, Held, KEYS, Motion};
+use super::keys::{self, Command, Held, Motion};
 use super::shelf::{self, Shelf, Splice};
 use super::widgets::Grid;
 
@@ -87,6 +88,16 @@ pub fn message(session: &Session, screenshots_only: bool) -> Option<Message> {
             explain("system-search-symbolic", "No Results Found", detail)
         }
     }
+}
+
+/// A change of which clips are selected.
+pub enum Select {
+    /// See `Selection::toggle`.
+    Toggle(PathBuf, Option<PathBuf>),
+    /// See `Selection::extend`.
+    Extend(PathBuf, Option<PathBuf>),
+    All,
+    Clear,
 }
 
 /// Which clips a page shows. Another choice starts at the top.
@@ -189,6 +200,8 @@ pub struct LibraryPage {
     row_views: RefCell<HashMap<gtk::ListItem, RowView>>,
     shelf: RefCell<Shelf>,
     favorites: RefCell<HashSet<String>>,
+    /// The clips to change together, apart from the one selected in `shelf`.
+    selection: RefCell<Selection>,
     thumbnails: RefCell<Cache<gdk::Texture>>,
     loading: Cell<bool>,
     view: RefCell<Option<View>>,
@@ -198,6 +211,7 @@ pub struct LibraryPage {
     changing: Cell<bool>,
     held: Rc<Held>,
     on_action: OnceCell<Box<dyn Fn(ClipAction, PathBuf)>>,
+    on_select: OnceCell<Box<dyn Fn(Select)>>,
     games: GameFilter,
 }
 
@@ -235,6 +249,7 @@ impl LibraryPage {
             row_views: RefCell::default(),
             shelf: RefCell::default(),
             favorites: RefCell::default(),
+            selection: RefCell::default(),
             thumbnails: RefCell::default(),
             loading: Cell::new(false),
             view: RefCell::default(),
@@ -242,6 +257,7 @@ impl LibraryPage {
             changing: Cell::new(false),
             held: Rc::default(),
             on_action: OnceCell::new(),
+            on_select: OnceCell::new(),
             games: GameFilter::new(),
         });
         this.connect();
@@ -299,7 +315,7 @@ impl LibraryPage {
 
         let shortcuts = gtk::ShortcutController::new();
         shortcuts.set_propagation_phase(gtk::PropagationPhase::Capture);
-        for (keys, command) in KEYS {
+        for (keys, command) in keys::keys() {
             let run = clone!(
                 #[weak(rename_to = this)]
                 self,
@@ -308,7 +324,7 @@ impl LibraryPage {
                 move |_: &gtk::Widget, _: Option<&glib::Variant>| this.key(command)
             );
             shortcuts.add_shortcut(gtk::Shortcut::new(
-                gtk::ShortcutTrigger::parse_string(keys),
+                gtk::ShortcutTrigger::parse_string(&keys),
                 Some(gtk::CallbackAction::new(run)),
             ));
         }
@@ -342,6 +358,10 @@ impl LibraryPage {
 
     pub fn connect_action(&self, on_action: impl Fn(ClipAction, PathBuf) + 'static) {
         _ = self.on_action.set(Box::new(on_action));
+    }
+
+    pub fn connect_select(&self, on_select: impl Fn(Select) + 'static) {
+        _ = self.on_select.set(Box::new(on_select));
     }
 
     /// Notices which keys are held anywhere in the window.
@@ -384,6 +404,7 @@ impl LibraryPage {
         }
         let focused = self.has_focus();
         self.favorites.borrow_mut().clone_from(session.favorites());
+        self.selection.borrow_mut().clone_from(session.selection());
         let mut shelf = self.shelf.borrow_mut();
         Some(Update {
             splice: shelf.follow(session, changes, focused),
@@ -570,8 +591,23 @@ impl LibraryPage {
             return;
         };
         card.show_favorite(browse::is_favorite(&self.favorites.borrow(), &clip.path));
-        card.show_selected(self.shelf.borrow().selected() == Some(&clip.path));
+        self.show_marks(card);
         card.show_thumbnail(self.thumbnails.borrow().get(&clip));
+    }
+
+    fn show_marks(&self, card: &Card) {
+        let selection = self.selection.borrow();
+        let picked = card
+            .clip()
+            .is_some_and(|clip| selection.contains(&clip.path));
+        let selected = self
+            .shelf
+            .borrow()
+            .selected()
+            .is_some_and(|path| card.shows(path));
+        let picking = !selection.is_empty();
+        card.show_selected(if picking { picked } else { selected });
+        card.show_picked(picked, picking || selected);
     }
 
     /// The cards in the list that show a clip. A row that had the focus outlives its removal from the
@@ -602,13 +638,11 @@ impl LibraryPage {
     }
 
     fn select(&self, path: PathBuf) {
-        if let Some(card) = self.selected_card() {
-            card.show_selected(false);
-        }
-        if let Some(card) = self.card(&path) {
-            card.show_selected(true);
-        }
+        let cards = [self.selected_card(), self.card(&path)];
         self.shelf.borrow_mut().select(path);
+        for card in cards.into_iter().flatten() {
+            self.show_marks(&card);
+        }
     }
 
     /// Whether a card, or its favorite button, has the keyboard focus.
@@ -770,6 +804,21 @@ impl LibraryPage {
         match event {
             card::Event::Focused if self.changing.get() => {}
             card::Event::Focused => self.select(path),
+            card::Event::Click => self.clear_selection(),
+            card::Event::Pick { range: true } => {
+                self.change_selection(Select::Extend(path, self.selected()));
+            }
+            card::Event::Pick { range: false } => {
+                self.change_selection(Select::Toggle(path, self.selected()));
+            }
+            card::Event::Check { range } => {
+                self.change_selection(if range {
+                    Select::Extend(path.clone(), self.selected())
+                } else {
+                    Select::Toggle(path.clone(), None)
+                });
+                self.focus(&path);
+            }
             card::Event::Open => self.act(ClipAction::Open, path),
             card::Event::Favorite => self.act(ClipAction::Favorite, path),
             card::Event::Menu(x, y) => {
@@ -783,6 +832,33 @@ impl LibraryPage {
         if let Some(on_action) = self.on_action.get() {
             on_action(action, path);
         }
+    }
+
+    fn change_selection(&self, change: Select) {
+        if let Some(on_select) = self.on_select.get() {
+            on_select(change);
+        }
+    }
+
+    fn clear_selection(&self) {
+        if !self.selection.borrow().is_empty() {
+            self.change_selection(Select::Clear);
+        }
+    }
+
+    /// The menu of a clip, or of the whole selection if the clip is in it.
+    fn menu(&self, path: &Path) -> gio::Menu {
+        if !self.selection.borrow().contains(path) {
+            self.clear_selection();
+        }
+        let selection = self.selection.borrow();
+        if selection.len() < 2 {
+            return card::menu(path);
+        }
+        let shelf = self.shelf.borrow();
+        let favorites = self.favorites.borrow();
+        let mut selected = shelf.clips().filter(|clip| selection.contains(&clip.path));
+        card::selection_menu(selected.all(|clip| browse::is_favorite(&favorites, &clip.path)))
     }
 
     /// Opens a clip's menu at a point of its card, or in the middle of the card.
@@ -802,7 +878,7 @@ impl LibraryPage {
         // It would cover the menu.
         card.set_has_tooltip(false);
         let menu = self.grid.menu();
-        menu.set_menu_model(Some(&card::menu(path)));
+        menu.set_menu_model(Some(&self.menu(path)));
         menu.set_pointing_to(Some(&gdk::Rectangle::new(
             point.x() as i32,
             point.y() as i32,
@@ -817,9 +893,28 @@ impl LibraryPage {
         if !command.repeats() && self.held.repeating() {
             return Propagation::Stop;
         }
-        if let Command::Move(motion) = command {
-            self.move_focus(motion);
+        if let Some(motion) = command.motion() {
+            self.move_focus(command, motion);
             return Propagation::Stop;
+        }
+        let selecting = !self.selection.borrow().is_empty();
+        match command {
+            Command::SelectAll => {
+                self.change_selection(Select::All);
+                return Propagation::Stop;
+            }
+            Command::ClearSelection if selecting => {
+                self.change_selection(Select::Clear);
+                return Propagation::Stop;
+            }
+            Command::ClearSelection => return Propagation::Proceed,
+            Command::Act(ClipAction::Delete) if selecting => {
+                let action = format!("win.{}", card::DELETE_SELECTION);
+                // It is turned off while the last one is being done.
+                _ = self.list.activate_action(&action, None);
+                return Propagation::Stop;
+            }
+            _ => {}
         }
         let Some(card) = self.selected_card() else {
             return Propagation::Proceed;
@@ -832,12 +927,13 @@ impl LibraryPage {
             Command::Act(ClipAction::Open) if card.on_favorite() => return Propagation::Proceed,
             Command::Act(action) => self.act(action, path),
             Command::Menu => self.open_menu(&path, None),
-            Command::Move(_) => {}
+            Command::ToggleSelected => self.change_selection(Select::Toggle(path, None)),
+            _ => {}
         }
         Propagation::Stop
     }
 
-    fn move_focus(&self, motion: Motion) {
+    fn move_focus(&self, command: Command, motion: Motion) {
         let shelf = self.shelf.borrow();
         let height = self
             .selected_card()
@@ -855,6 +951,13 @@ impl LibraryPage {
         let heading = row.and_then(|row| row.checked_sub(1)).filter(|_| up);
         let heading = heading.filter(|row| matches!(shelf.rows()[*row], Row::Heading(_)));
         drop(shelf);
+        match command {
+            Command::Extend(_) => {
+                self.change_selection(Select::Extend(path.clone(), self.selected()));
+            }
+            Command::Move(_) => self.clear_selection(),
+            _ => {}
+        }
         self.focus(&path);
         // Shows the day along with its first row. It is in view already on the way down, where
         // scrolling to it would undo scrolling to the row.

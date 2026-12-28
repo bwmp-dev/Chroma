@@ -1,10 +1,11 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::accessible;
 use gtk::glib::{self, clone};
+use library::batch::Removal;
 
 const CANCEL: &str = "cancel";
 const RENAME: &str = "rename";
@@ -163,8 +164,46 @@ impl RenameDialog {
 }
 
 pub fn delete(title: &str, delete: impl Fn() + 'static) -> adw::AlertDialog {
+    confirm_delete(&format!("\"{title}\""), delete)
+}
+
+/// Asks about several clips, and whether to include the favorites among them.
+pub fn delete_selected(removal: Removal, delete: impl Fn(&Removal) + 'static) -> adw::AlertDialog {
+    let removal = Rc::new(RefCell::new(removal));
+    let confirmed = Rc::clone(&removal);
+    let dialog = confirm_delete("", move || delete(&confirmed.borrow()));
+    let show = |dialog: &adw::AlertDialog, removal: &Removal| {
+        dialog.set_heading(Some(&heading(&removal.label())));
+        dialog.set_body(&removal.note().unwrap_or_default());
+        dialog.set_response_enabled(DELETE, removal.is_ready());
+    };
+    show(&dialog, &removal.borrow());
+    let label = removal.borrow().favorites_label();
+    if let Some(label) = label {
+        let include = gtk::CheckButton::builder()
+            .label(label)
+            .halign(gtk::Align::Center)
+            .build();
+        include.connect_toggled(clone!(
+            #[weak]
+            dialog,
+            move |include| {
+                removal.borrow_mut().include_favorites = include.is_active();
+                show(&dialog, &removal.borrow());
+            }
+        ));
+        dialog.set_extra_child(Some(&include));
+    }
+    dialog
+}
+
+fn heading(what: &str) -> String {
+    format!("Move {what} to the Trash?")
+}
+
+fn confirm_delete(what: &str, delete: impl Fn() + 'static) -> adw::AlertDialog {
     let dialog = adw::AlertDialog::builder()
-        .heading(format!("Move \"{title}\" to the Trash?"))
+        .heading(heading(what))
         .default_response(CANCEL)
         .close_response(CANCEL)
         .build();
