@@ -1,6 +1,10 @@
 fn main() {
     #[cfg(windows)]
-    embed_resource::compile("app.rc", embed_resource::NONE)
-        .manifest_required()
-        .expect("embedding the application icon");
+    {
+        println!("cargo:rerun-if-changed=app.rc");
+        println!("cargo:rerun-if-changed=../../assets/chroma.ico");
+        embed_resource::compile("app.rc", embed_resource::NONE)
+            .manifest_required()
+            .expect("embedding the application icon");
+    }
 }

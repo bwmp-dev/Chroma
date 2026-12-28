@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Chroma</title>
+  <defs>
+    <linearGradient id="spine" x1="55" y1="46" x2="55" y2="212" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#a70d43"/>
+      <stop offset="0.38" stop-color="#f32450"/>
+      <stop offset="0.66" stop-color="#fb2673"/>
+      <stop offset="1" stop-color="#9e1bbd"/>
+    </linearGradient>
+    <linearGradient id="lower" x1="76" y1="235" x2="221" y2="136" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#a433ef"/>
+      <stop offset="0.46" stop-color="#6149ff"/>
+      <stop offset="0.78" stop-color="#278efb"/>
+      <stop offset="1" stop-color="#10c9e7"/>
+    </linearGradient>
+    <linearGradient id="upper" x1="68" y1="31" x2="221" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ff2a47"/>
+      <stop offset="0.55" stop-color="#ff522d"/>
+      <stop offset="1" stop-color="#ffb526"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#spine)" d="M68 24.077A120 120 0 0 0 68 231.923L90 216V40Z"/>
+  <path fill="url(#upper)" d="M24.077 68A120 120 0 0 1 227.485 60.897A16 16 0 0 1 222.22 83.7L180.131 108C174.56 111.217 167.7 111.217 162.13 108L114 80.212C100.745 72.56 90 78.764 90 94.068C90 38 45.077 31.627 24.077 68Z"/>
+  <path fill="url(#lower)" d="M24.077 188C45.077 224.373 90 218 90 163.144C90 178.448 100.745 184.652 114 177L199.231 127.792A30 30 0 0 1 242.975 162.364A120 120 0 0 1 24.077 188Z"/>
+</svg>

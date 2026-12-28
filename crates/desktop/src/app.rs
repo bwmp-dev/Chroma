@@ -995,7 +995,7 @@ impl ChromaApp {
             .flex_none()
             .px(px(if tight { 12. } else { GRID_PADDING }))
             .gap(px(if tight { 4. } else { 9. }))
-            .child(brand_mark(theme.foreground))
+            .child(img("chroma-small.png").size(px(18.)).flex_none())
             .when(!tight, |el| {
                 el.child(div().font_semibold().mr_3().child("Chroma"))
             })
@@ -1738,19 +1738,6 @@ impl ChromaApp {
         }
         cx.notify();
     }
-}
-
-/// A neutral ring: a solid red dot here would read as a "recording" light next to the real status.
-fn brand_mark(color: Hsla) -> impl IntoElement {
-    div()
-        .size(px(14.))
-        .rounded_full()
-        .border_2()
-        .border_color(color)
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(div().size(px(4.)).rounded_full().bg(color))
 }
 
 /// Renders a hotkey such as `Alt+F10` as a key cap.

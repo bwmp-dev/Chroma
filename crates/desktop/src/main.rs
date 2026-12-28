@@ -68,6 +68,10 @@ struct AppAssets;
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        if path == "chroma-small.png" {
+            let icon = include_bytes!("../../../assets/chroma-small.png");
+            return Ok(Some(Cow::Borrowed(icon)));
+        }
         match ExtraIcons.load(path)? {
             Some(icon) => Ok(Some(icon)),
             None => gpui_kit_assets::Assets.load(path),
