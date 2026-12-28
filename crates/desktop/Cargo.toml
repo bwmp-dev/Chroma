@@ -12,8 +12,6 @@ path = "src/main.rs"
 protocol.workspace = true
 games.workspace = true
 chroma-overlay = { path = "../overlay" }
-ab_glyph = { version = "0.2", default-features = false, features = ["std"] }
-epaint_default_fonts = "0.33"
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 tempfile = "3"
 anyhow.workspace = true

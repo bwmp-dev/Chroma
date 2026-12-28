@@ -21,9 +21,12 @@ use gpui_component::{
     v_flex,
 };
 use gpui_kit_assets::IconName;
+use library::editing::{
+    MIN_TRIM, MIX_NAME, Sources, encode_for_sharing, filmstrip_times, saved_audio_names, set_edge,
+};
 use media::trim::ClipInfo;
 
-use crate::clips::{self, Clip, format_duration, format_time, parse_time, track_label};
+use crate::clips::{self, Clip, format_duration, format_time, parse_time};
 use crate::preview::{FILMSTRIP_WIDTH, PREVIEW_WIDTH, to_image};
 use media::player::{Player, PlayerEvent};
 
@@ -31,7 +34,6 @@ actions!(chroma, [CancelRename]);
 
 /// Key context around the rename field, so Escape cancels the rename instead of closing the clip.
 pub const RENAME_CONTEXT: &str = "ClipRename";
-const FILMSTRIP_FRAMES: usize = 12;
 
 pub enum DetailsEvent {
     /// Files changed on disk; select `path` once the library has been rescanned.
@@ -60,20 +62,6 @@ fn share_clip(source: &Path, start: f64, end: f64, audio: Option<u32>) -> anyhow
     let path = temp.path().join("clip.mp4");
     encode_for_sharing(source, &path, start, end, audio, available)?;
     account.send_clip(&path).map(Exported::Link)
-}
-
-fn encode_for_sharing(
-    source: &Path,
-    path: &Path,
-    start: f64,
-    end: f64,
-    audio: Option<u32>,
-    available: u64,
-) -> anyhow::Result<()> {
-    // Always flatten the selected range, even if the original fits. It can contain isolated mics.
-    let budget = available.min(((end - start) * 2_500_000.0).ceil() as u64);
-    media::export::export(source, path, start, end, budget, audio, |_| {})?;
-    Ok(())
 }
 
 enum Handle {
@@ -215,7 +203,9 @@ impl ClipDetails {
     pub fn edit(&mut self, cx: &mut Context<Self>) {
         if self.clip.screenshot() {
             self.photo.editing = true;
-            self.photo.selection.tool = chroma_overlay::selection::Tool::Pen;
+            if let Some(editor) = &mut self.photo.editor {
+                editor.selection.tool = chroma_overlay::selection::Tool::Pen;
+            }
         } else {
             self.editing = true;
             self.mixer.open = false;
@@ -352,16 +342,13 @@ impl ClipDetails {
         };
         let input = if is_start { start_input } else { end_input };
         let duration = self.duration();
-        let (mut start, mut end) = self.range;
-        if let Some(seconds) = parse_time(&input.read(cx).value()) {
-            if is_start {
-                start = seconds.clamp(0.0, (end - MIN_TRIM).max(0.0));
-            } else {
-                end = seconds.clamp((start + MIN_TRIM).min(duration), duration);
-            }
-        }
-        let changed = (start, end) != self.range;
-        self.range = (start, end);
+        let range = match parse_time(&input.read(cx).value()) {
+            Some(seconds) => set_edge(self.range, is_start, seconds, duration),
+            None => self.range,
+        };
+        let changed = range != self.range;
+        self.range = range;
+        let (start, end) = range;
         self.resync_trim_inputs = true;
         if changed {
             self.show_time(if is_start { start } else { end }, cx);
@@ -765,7 +752,7 @@ impl ClipDetails {
             cx.spawn_in(window, async move |this, cx| {
                 let result = cx
                     .background_spawn(async move {
-                        let mut source = std::fs::File::open(temp.path().join("mix.mp4"))?;
+                        let mut source = std::fs::File::open(temp.path().join(MIX_NAME))?;
                         let mut out = std::fs::File::create_new(&dest)?;
                         std::io::copy(&mut source, &mut out)?;
                         std::io::Result::Ok(dest)
@@ -1261,11 +1248,11 @@ impl ClipDetails {
         let snap = (seconds * 10.).round() / 10.;
         let t = match self.drag {
             Some(Handle::Start) => {
-                self.range.0 = snap.clamp(0., (end - MIN_TRIM).max(0.));
+                self.range = set_edge(self.range, true, snap, duration);
                 self.range.0
             }
             Some(Handle::End) => {
-                self.range.1 = snap.clamp((start + MIN_TRIM).min(duration), duration);
+                self.range = set_edge(self.range, false, snap, duration);
                 self.range.1
             }
             Some(Handle::Cursor) => seconds,
@@ -1463,11 +1450,6 @@ impl ClipDetails {
     }
 }
 
-/// Seeking lands on the keyframe before the requested time, and players' timestamps can sit a
-/// little after the container's (B-frame delay), so asking for exactly a keyframe's time can
-/// decode a whole extra second. Asking slightly later decodes only a few frames.
-const KEYFRAME_MARGIN: f64 = 0.1;
-
 /// A running player and what the panel shows about it.
 struct Playback {
     player: Player,
@@ -1546,65 +1528,6 @@ impl Playback {
     }
 }
 
-/// Whether the game and the mic are in the clip file; `None` for one without a track of its own.
-#[derive(Debug, PartialEq)]
-struct Sources {
-    game: Option<bool>,
-    mic: Option<bool>,
-}
-
-impl Sources {
-    /// `saved` names the original audio tracks while some are left out of the file.
-    fn of(current: &[String], saved: Option<&[String]>) -> Self {
-        let available = saved.unwrap_or(current);
-        let state = |name: &str| {
-            available
-                .iter()
-                .any(|track| track == name)
-                .then(|| current.iter().any(|track| track == name))
-        };
-        Self {
-            game: state(protocol::DESKTOP_AUDIO_TRACK),
-            mic: state(protocol::MIC_TRACK),
-        }
-    }
-
-    /// The tracks to keep after toggling the game (or else the mic), or `None` to put every
-    /// original track back.
-    fn keep_after_toggle(&self, game: bool) -> Option<Vec<&'static str>> {
-        let (mut game_in, mut mic_in) = (self.game, self.mic);
-        let flipped = if game { &mut game_in } else { &mut mic_in };
-        if let Some(present) = flipped {
-            *present = !*present;
-        }
-        if game_in != Some(false) && mic_in != Some(false) {
-            return None;
-        }
-        Some(
-            [
-                (game_in == Some(true)).then_some(protocol::DESKTOP_AUDIO_TRACK),
-                (mic_in == Some(true)).then_some(protocol::MIC_TRACK),
-            ]
-            .into_iter()
-            .flatten()
-            .collect(),
-        )
-    }
-}
-
-/// Names of the clip's original audio tracks while some are muted, read from where they're saved.
-/// Saved audio that can't be read shows as nothing muted.
-fn saved_audio_names(clip: &Path) -> Option<Vec<String>> {
-    let originals = protocol::muted_audio_path(clip);
-    if !originals.exists() {
-        return None;
-    }
-    media::trim::audio_track_names(&originals).ok()
-}
-
-/// The shortest range a trimmed copy can have, in seconds.
-const MIN_TRIM: f64 = 0.1;
-
 /// A labelled, editable time (the input exists from the first render onwards).
 fn time_field(
     label: &'static str,
@@ -1624,21 +1547,6 @@ fn time_field(
             Some(input) => div().w(px(76.)).child(Input::new(input)).into_any_element(),
             None => div().child(format_time(fallback)).into_any_element(),
         })
-}
-
-/// Times for the trim strip: evenly spaced, each snapped back to a keyframe so it decodes fast.
-fn filmstrip_times(duration: f64, keyframes: &[f64]) -> Vec<f64> {
-    (0..FILMSTRIP_FRAMES)
-        .map(|i| {
-            let target = duration * (i as f64 + 0.5) / FILMSTRIP_FRAMES as f64;
-            let keyframe = keyframes
-                .iter()
-                .copied()
-                .filter(|&k| k <= target)
-                .fold(0.0, f64::max);
-            (keyframe + KEYFRAME_MARGIN).min(duration)
-        })
-        .collect()
 }
 
 impl Render for ClipDetails {
@@ -1719,65 +1627,5 @@ fn codec_name(code: &str) -> String {
         "hvc1" | "hev1" => "HEVC".into(),
         "av01" => "AV1".into(),
         other => other.into(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn names(names: &[&str]) -> Vec<String> {
-        names.iter().map(|n| n.to_string()).collect()
-    }
-
-    #[test]
-    fn muting_removes_tracks_and_unmuting_restores_all() {
-        let all = names(&["Desktop + mic", "Desktop audio", "Microphone"]);
-        let full = Sources::of(&all, None);
-        assert_eq!(full.game, Some(true));
-        assert_eq!(full.keep_after_toggle(false), Some(vec!["Desktop audio"]));
-        assert_eq!(full.keep_after_toggle(true), Some(vec!["Microphone"]));
-
-        let mic_muted = Sources::of(&names(&["Desktop audio"]), Some(&all));
-        assert_eq!(
-            mic_muted,
-            Sources {
-                game: Some(true),
-                mic: Some(false)
-            }
-        );
-        assert_eq!(mic_muted.keep_after_toggle(false), None);
-        assert_eq!(mic_muted.keep_after_toggle(true), Some(vec![]));
-    }
-
-    #[test]
-    fn mixed_or_single_tracks_offer_only_what_exists() {
-        let mixed = Sources::of(&names(&["Desktop + mic"]), None);
-        assert_eq!(
-            mixed,
-            Sources {
-                game: None,
-                mic: None
-            }
-        );
-        let desktop_only = Sources::of(&names(&["Desktop audio"]), None);
-        assert_eq!(desktop_only.mic, None);
-        assert_eq!(desktop_only.keep_after_toggle(true), Some(vec![]));
-        let silenced = Sources::of(&[], Some(&names(&["Desktop audio"])));
-        assert_eq!(silenced.keep_after_toggle(true), None);
-    }
-
-    #[test]
-    fn filmstrip_frames_snap_back_to_keyframes() {
-        let keyframes = [0.0, 1.0, 2.0, 3.0];
-        let times = filmstrip_times(4.0, &keyframes);
-        assert_eq!(times.len(), FILMSTRIP_FRAMES);
-        let expected: Vec<f64> = keyframes
-            .iter()
-            .flat_map(|k| {
-                std::iter::repeat_n(k + KEYFRAME_MARGIN, FILMSTRIP_FRAMES / keyframes.len())
-            })
-            .collect();
-        assert_eq!(times, expected);
     }
 }

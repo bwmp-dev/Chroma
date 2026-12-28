@@ -997,7 +997,6 @@ dependencies = [
 name = "chroma-desktop"
 version = "0.1.4"
 dependencies = [
- "ab_glyph",
  "anyhow",
  "chroma-games",
  "chroma-library",
@@ -1006,7 +1005,6 @@ dependencies = [
  "chroma-protocol",
  "chrono",
  "embed-resource",
- "epaint_default_fonts",
  "gpui-component",
  "gpui-kit-assets",
  "gpui-pre",
