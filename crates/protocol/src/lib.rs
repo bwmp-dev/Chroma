@@ -647,6 +647,10 @@ fn save_favorites(dir: &Path, favorites: &HashSet<String>) -> io::Result<()> {
 
 const MUTED_AUDIO_DIR: &str = ".chroma-muted";
 
+/// Where a clips folder keeps a receipt for each clip that automatic cleanup may delete, under the
+/// clip's name.
+pub const OWNED_DIR: &str = ".chroma-owned";
+
 /// Where a clip's original audio tracks are kept while some are muted (removed from the clip
 /// file), so they can be put back. It travels with the clip on renames and deletes.
 pub fn muted_audio_path(clip: &Path) -> PathBuf {

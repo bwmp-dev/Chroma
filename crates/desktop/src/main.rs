@@ -17,8 +17,10 @@ use gpui::{
     WindowOptions, px, rgb, size,
 };
 use gpui_component::{Root, Theme, ThemeMode};
+use library::browse::Direction;
 use library::{clips, platform};
 
+use crate::app::batch::{ExtendSelection, MoveHighlight, SelectAll, ToggleSelected};
 use crate::app::{
     APP_CONTEXT, ChromaApp, CopySelected, DeleteSelected, FocusSearch, GoBack, LIBRARY_CONTEXT,
     PlaySelected, RenameSelected, SelectAbove, SelectBelow, SelectNext, SelectPrevious,
@@ -155,5 +157,18 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-,", ToggleSettings, app),
         KeyBinding::new("escape", GoBack, app),
         KeyBinding::new("escape", CancelRename, Some(RENAME_CONTEXT)),
+        KeyBinding::new("ctrl-a", SelectAll, library),
+        KeyBinding::new("ctrl-space", ToggleSelected, library),
     ]);
+    for (extend, highlight, direction) in [
+        ("shift-right", "ctrl-right", Direction::Next),
+        ("shift-left", "ctrl-left", Direction::Previous),
+        ("shift-up", "ctrl-up", Direction::Up),
+        ("shift-down", "ctrl-down", Direction::Down),
+    ] {
+        cx.bind_keys([
+            KeyBinding::new(extend, ExtendSelection(direction), library),
+            KeyBinding::new(highlight, MoveHighlight(direction), library),
+        ]);
+    }
 }

@@ -1,3 +1,5 @@
+pub mod batch;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -5,7 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use chrono::Local;
 use gpui::{
-    AnyElement, AppContext, Context, Entity, FocusHandle, Focusable, Hsla, ImageSource,
+    AnyElement, AppContext, ClickEvent, Context, Entity, FocusHandle, Focusable, Hsla, ImageSource,
     InteractiveElement, IntoElement, ObjectFit, ParentElement, Render, RenderImage, SharedString,
     StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, Window, actions, div, img,
     prelude::FluentBuilder as _, px,
@@ -16,7 +18,7 @@ use gpui_component::{
     h_flex,
     input::{Input, InputEvent, InputState},
     kbd::Kbd,
-    menu::{DropdownMenu, PopupMenuItem},
+    menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
     notification::Notification,
     scroll::ScrollableElement,
     tooltip::Tooltip,
@@ -24,6 +26,7 @@ use gpui_component::{
 };
 use library::browse::{self, Direction, Filter, Group, Library};
 use library::recorder::{self, RecorderState, query_status};
+use library::selection::Selection;
 use protocol::{Config, Mode, Request, Response, SourceChoice, Status, WindowTarget};
 
 use crate::clips::{self, Clip, format_duration};
@@ -80,7 +83,12 @@ pub struct ChromaApp {
     library: Library,
     scanning: bool,
     scan_again: bool,
+    /// The highlighted clip, which most keys act on.
     selected: Option<PathBuf>,
+    selection: Selection,
+    /// What is being done to several clips.
+    batch: Option<String>,
+    choosing_folder: bool,
     details: Option<(Entity<ClipDetails>, Subscription)>,
     thumbnails: HashMap<PathBuf, Thumbnail>,
     loading_thumbnail: bool,
@@ -130,6 +138,7 @@ impl ChromaApp {
                     SettingsEvent::UpdateReady => {
                         let safe = this.view == View::Settings
                             && !this.saving
+                            && this.batch.is_none()
                             && !this
                                 .details
                                 .as_ref()
@@ -206,6 +215,9 @@ impl ChromaApp {
             scanning: false,
             scan_again: false,
             selected: None,
+            selection: Selection::default(),
+            batch: None,
+            choosing_folder: false,
             details: None,
             thumbnails: HashMap::new(),
             loading_thumbnail: false,
@@ -365,6 +377,7 @@ impl ChromaApp {
 
     fn open(&mut self, path: PathBuf, edit: bool, cx: &mut Context<Self>) {
         self.stop_hover();
+        self.selection.clear();
         self.viewer = true;
         self.original = None;
         self.select(Some(path), cx);
@@ -553,6 +566,14 @@ impl ChromaApp {
     }
 
     fn move_selection(&mut self, direction: Direction, cx: &mut Context<Self>) {
+        if let Some(path) = self.neighbor(direction, cx) {
+            self.selection.clear();
+            self.select(Some(path), cx);
+        }
+    }
+
+    /// The clip beside the highlighted one, or the first if none is.
+    fn neighbor(&self, direction: Direction, cx: &Context<Self>) -> Option<PathBuf> {
         let groups = self.groups(cx);
         let lengths: Vec<usize> = groups.iter().map(|g| g.clips.len()).collect();
         let position = self.selected.as_ref().and_then(|selected| {
@@ -568,9 +589,7 @@ impl ChromaApp {
             Some(position) => browse::step(&lengths, position, self.grid_columns, direction),
             None => (!lengths.is_empty()).then_some((0, 0)),
         };
-        if let Some((g, i)) = target {
-            self.select(Some(groups[g].clips[i].path.clone()), cx);
-        }
+        target.map(|(g, i)| groups[g].clips[i].path.clone())
     }
 
     fn with_details(
@@ -1108,6 +1127,8 @@ impl ChromaApp {
     }
 
     fn render_grid(&mut self, available_width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let groups = self.groups(cx);
+        self.selection.retain_shown(&groups);
         let muted = cx.theme().muted_foreground;
         let message = match &self.library {
             Library::Loading => Some((None, "Loading library…".to_string(), None)),
@@ -1129,7 +1150,6 @@ impl ChromaApp {
             return placeholder(icon, title, detail, muted).into_any_element();
         }
 
-        let groups = self.groups(cx);
         if groups.is_empty() {
             let query = self.query(cx);
             return v_flex()
@@ -1173,10 +1193,7 @@ impl ChromaApp {
             let cards: Vec<AnyElement> = clips
                 .into_iter()
                 .enumerate()
-                .map(|(i, clip)| {
-                    self.render_card(g * 10_000 + i, clip, thumb_height, cx)
-                        .into_any_element()
-                })
+                .map(|(i, clip)| self.render_card(g * 10_000 + i, clip, thumb_height, cx))
                 .collect();
             sections.push(
                 v_flex()
@@ -1215,9 +1232,11 @@ impl ChromaApp {
         clip: Clip,
         thumb_height: f32,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let theme = cx.theme();
+    ) -> AnyElement {
         let selected = self.selected.as_ref() == Some(&clip.path);
+        let picked = self.selection.contains(&clip.path);
+        let pick_box = self.render_pick_box(id, &clip, cx).into_any_element();
+        let theme = cx.theme();
         let thumbnail = self.thumbnails.get(&clip.path);
         let preview = self.hover.as_ref().filter(|h| h.path == clip.path);
         let progress = preview.filter(|h| h.frame.is_some()).map(|h| h.progress);
@@ -1236,19 +1255,26 @@ impl ChromaApp {
         let focus = self.library_focus.clone();
         let border = if selected {
             theme.foreground
+        } else if picked {
+            theme.primary
         } else {
             gpui::transparent_black()
         };
 
-        v_flex()
+        let card = v_flex()
             .id(("clip", id))
             .group("card")
             .gap_2()
             .min_w_0()
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 window.focus(&focus, cx);
-                this.open(path.clone(), false, cx)
+                let modifiers = event.modifiers();
+                if modifiers.shift || modifiers.control {
+                    this.pick(path.clone(), modifiers.shift, true, cx)
+                } else {
+                    this.open(path.clone(), false, cx)
+                }
             }))
             .child(
                 div()
@@ -1266,7 +1292,7 @@ impl ChromaApp {
                     .bg(theme.muted)
                     .border_2()
                     .border_color(border)
-                    .when(!selected, |this| {
+                    .when(!selected && !picked, |this| {
                         this.hover(|style| style.border_color(theme.border))
                     })
                     .when_some(image, |this, image| {
@@ -1363,6 +1389,7 @@ impl ChromaApp {
                                 this.toggle_favorite(favorite_path.clone(), window, cx);
                             })),
                     )
+                    .child(pick_box)
                     .when_some(progress, |this, progress| {
                         this.child(
                             div()
@@ -1392,7 +1419,18 @@ impl ChromaApp {
                         el.child(Icon::new(gpui_kit_assets::IconName::Play).xsmall())
                             .child(format_duration(d))
                     }),
-            )
+            );
+        if !picked {
+            return card.into_any_element();
+        }
+        let app = cx.entity().downgrade();
+        card.context_menu(move |menu, _, cx| {
+            let Some(app) = app.upgrade() else {
+                return menu;
+            };
+            app.update(cx, |app, cx| app.selection_menu(menu, cx))
+        })
+        .into_any_element()
     }
 
     fn render_filters(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1558,6 +1596,9 @@ impl ChromaApp {
     }
 
     fn delete_selected(&mut self, _: &DeleteSelected, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.selection.is_empty() {
+            return self.confirm_delete_picked(window, cx);
+        }
         self.with_details(window, cx, |details, window, cx| {
             details.confirm_delete(window, cx)
         });
@@ -1565,6 +1606,7 @@ impl ChromaApp {
 
     fn rename_selected(&mut self, _: &RenameSelected, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected.is_some() {
+            self.selection.clear();
             self.viewer = true;
             cx.notify()
         }
@@ -1631,6 +1673,9 @@ impl ChromaApp {
                         .is_some_and(|(d, _)| d.update(cx, |d, cx| d.back(window, cx)))
                 {
                     return;
+                }
+                if !self.selection.is_empty() {
+                    return self.clear_selection(window, cx);
                 }
                 if !self.viewer && self.searching {
                     self.searching = false;
@@ -1744,6 +1789,10 @@ impl Render for ChromaApp {
                             .on_action(cx.listener(Self::delete_selected))
                             .on_action(cx.listener(Self::rename_selected))
                             .on_action(cx.listener(Self::copy_selected))
+                            .on_action(cx.listener(Self::extend_selection))
+                            .on_action(cx.listener(Self::move_highlight))
+                            .on_action(cx.listener(Self::toggle_selected))
+                            .on_action(cx.listener(Self::select_all))
                             .flex_1()
                             .min_w_0()
                             .child(library),
@@ -1752,6 +1801,7 @@ impl Render for ChromaApp {
             }
         };
 
+        let selecting = !self.selection.is_empty() || self.batch.is_some();
         v_flex()
             .size_full()
             .key_context(APP_CONTEXT)
@@ -1761,7 +1811,11 @@ impl Render for ChromaApp {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .when(!in_settings && !viewing, |el| {
-                el.child(self.render_top_bar(viewport, cx))
+                if selecting {
+                    el.child(self.render_selection_bar(cx))
+                } else {
+                    el.child(self.render_top_bar(viewport, cx))
+                }
             })
             .when(!in_settings && !viewing && self.failed_checks > 0, |this| {
                 this.child(self.render_check_banner(cx))
