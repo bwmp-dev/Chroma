@@ -361,7 +361,11 @@ impl Library {
             Command::Rename => CardAction::Rename,
             Command::Delete => CardAction::Delete,
             // `Shell` handles these.
-            Command::Search | Command::Settings | Command::Back | Command::PlayPause => return,
+            Command::Search
+            | Command::Settings
+            | Command::Back
+            | Command::Cancel
+            | Command::PlayPause => return,
         };
         if let Some(path) = current {
             self.act(action(path), work);

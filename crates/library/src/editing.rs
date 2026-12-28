@@ -6,7 +6,7 @@ use tempfile::TempDir;
 
 use crate::clips::track_label;
 
-const FILMSTRIP_FRAMES: usize = 12;
+pub const FILMSTRIP_FRAMES: usize = 12;
 /// Seeking lands on the keyframe before the requested time, and players' timestamps can sit a
 /// little after the container's (B-frame delay), so asking for exactly a keyframe's time can
 /// decode a whole extra second. Asking slightly later decodes only a few frames.

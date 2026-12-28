@@ -18,6 +18,8 @@ pub enum Command {
     Copy,
     /// Return from a clip's page to the library.
     Back,
+    /// Stop editing a clip, or else do the same as `Back`.
+    Cancel,
     PlayPause,
 }
 
@@ -41,6 +43,10 @@ pub enum Focus {
     Commands,
     /// Elsewhere on a clip's page.
     Player,
+    /// The trim strip, whose handles have their own arrow keys.
+    Strip,
+    /// The boxes and buttons for trimming.
+    Trim,
     /// Anywhere else, such as while typing in the search box.
     Elsewhere,
 }
@@ -61,16 +67,18 @@ fn command(key: VirtualKey, modifiers: InputModifiers, focus: Focus) -> Option<C
         (NONE, VirtualKey::ENTER) if focus == Focus::Card => Command::Open,
         (NONE, VirtualKey::DELETE) => Command::Delete,
         (NONE, F2) => Command::Rename,
-        (NONE, VirtualKey::ESCAPE) => Command::Back,
+        (NONE, VirtualKey::ESCAPE) => Command::Cancel,
         (NONE, VirtualKey::SPACE) => Command::PlayPause,
         _ => return None,
     };
     let file = matches!(command, Command::Rename | Command::Delete | Command::Copy);
     let runs = match focus {
-        Focus::Card | Focus::Favorite => !matches!(command, Command::Back | Command::PlayPause),
+        Focus::Card | Focus::Favorite => !matches!(command, Command::Cancel | Command::PlayPause),
         Focus::Page => matches!(command, Command::Move(_)),
-        Focus::Commands => file || command == Command::Back,
+        Focus::Commands => file || command == Command::Cancel,
         Focus::Player => !matches!(command, Command::Move(Direction::Up | Direction::Down)),
+        Focus::Strip => !matches!(command, Command::Move(_)),
+        Focus::Trim => command == Command::Cancel,
         Focus::Dialog | Focus::Elsewhere => false,
     };
     runs.then_some(command)
@@ -142,7 +150,11 @@ mod tests {
             (VirtualKey::UP, None, None),
             (VirtualKey::ENTER, None, None),
             (F2, Some(Command::Rename), Some(Command::Rename)),
-            (VirtualKey::ESCAPE, Some(Command::Back), Some(Command::Back)),
+            (
+                VirtualKey::ESCAPE,
+                Some(Command::Cancel),
+                Some(Command::Cancel),
+            ),
         ] {
             assert_eq!(command(key, NONE, Focus::Player), on_page);
             assert_eq!(command(key, NONE, Focus::Commands), on_commands);
@@ -155,6 +167,24 @@ mod tests {
         assert_eq!(alt_left(Focus::Player), Some(Command::Back));
         assert_eq!(alt_left(Focus::Elsewhere), Some(Command::Back));
         assert_eq!(alt_left(Focus::Dialog), None);
+    }
+
+    #[test]
+    fn trimming_keeps_the_keys_of_its_controls() {
+        for (key, on_strip, on_trim) in [
+            (
+                VirtualKey::ESCAPE,
+                Some(Command::Cancel),
+                Some(Command::Cancel),
+            ),
+            (VirtualKey::SPACE, Some(Command::PlayPause), None),
+            (VirtualKey::DELETE, Some(Command::Delete), None),
+            (VirtualKey::LEFT, None, None),
+            (VirtualKey::ENTER, None, None),
+        ] {
+            assert_eq!(command(key, NONE, Focus::Strip), on_strip);
+            assert_eq!(command(key, NONE, Focus::Trim), on_trim);
+        }
     }
 
     #[test]

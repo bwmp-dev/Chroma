@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use library::clips::{self, Clip};
+use library::editing::{MIN_TRIM, filmstrip_times, set_edge};
 use library::{platform, thumbnail};
 use media::frame::{Frame, frame_at};
 use media::player::{Player, PlayerEvent};
@@ -15,10 +16,12 @@ use super::card::CardAction;
 use super::keys::{self, Command, Focus};
 use super::shell::{self, Message, PAGE_MARGIN, SECONDARY_OPACITY, Shell};
 use super::surface::{Bgra, Surface, SurfaceInput};
+use super::timeline::{END_TOLERANCE, Timeline, TimelineChange, TimelineInput};
 
 const VIDEO_WIDTH: u32 = 1920;
 /// The longest side of a screenshot on the page.
 const PHOTO_SIZE: u32 = 2560;
+const STRIP_WIDTH: u32 = 160;
 /// How far the arrow keys seek, in seconds.
 pub const STEP: f64 = 5.0;
 
@@ -38,6 +41,10 @@ pub enum Work {
     Pause,
     Seek(f64),
     ClosePlayer,
+    /// Decode the next picture of the trim strip.
+    Strip(u32, PathBuf, f64),
+    /// Save a copy of this part of the clip. The number comes back in `Event::Trimmed`.
+    Trim(u32, PathBuf, (f64, f64)),
     /// Return to the library, because this clip is gone. With a notice unless the user deleted it.
     Leave(Option<(PathBuf, String)>),
 }
@@ -47,6 +54,8 @@ pub enum Loaded {
     Frame(Result<Bgra, String>),
     /// The picture and the size of its file's image.
     Photo(Result<(Bgra, (u32, u32)), String>),
+    /// None if the picture couldn't be decoded.
+    Strip(Option<EncodedImage>),
     Player(PlayerEvent),
 }
 
@@ -56,6 +65,16 @@ pub enum Event {
     Seek(f64),
     /// Seek by this many seconds.
     Step(f64),
+    /// Start or stop choosing a part of the clip to save.
+    Edit(bool),
+    Timeline(TimelineChange),
+    /// The text now in the box of the start (or else the end) time.
+    Type(bool, String),
+    /// Use what was typed.
+    EnterTime,
+    SaveCopy,
+    /// Whether the copy was saved.
+    Trimmed(u32, bool),
     /// This file is about to be renamed or deleted, so nothing may hold it open.
     Release(PathBuf),
     /// The rename or delete failed.
@@ -87,6 +106,18 @@ struct Open {
     wanted: Option<f64>,
     /// Whether the file is being renamed or deleted.
     released: bool,
+    edit: Option<Edit>,
+    /// The pictures of the trim strip loaded so far.
+    strip: Vec<Option<EncodedImage>>,
+    strip_loading: bool,
+}
+
+/// The part of a clip being chosen to save as a copy.
+struct Edit {
+    range: (f64, f64),
+    /// What is being typed as the start (or else the end), until it is entered.
+    typed: Option<(bool, String)>,
+    saving: bool,
 }
 
 /// The page of one clip or screenshot.
@@ -103,6 +134,10 @@ pub struct Details {
 impl Details {
     pub fn path(&self) -> Option<&Path> {
         Some(&self.open.as_ref()?.clip.path)
+    }
+
+    pub fn is_editing(&self) -> bool {
+        self.open.as_ref().is_some_and(|open| open.edit.is_some())
     }
 
     pub fn open(&mut self, clip: Clip) -> Vec<Work> {
@@ -122,6 +157,9 @@ impl Details {
             decoding: None,
             wanted: None,
             released: false,
+            edit: None,
+            strip: Vec::new(),
+            strip_loading: false,
         });
         work.extend(open.load(self.generation));
         work
@@ -144,18 +182,57 @@ impl Details {
             Event::TogglePlay => open.toggle_play(self.generation),
             Event::Seek(seconds) => open.seek(seconds, self.generation),
             Event::Step(seconds) => open.seek(open.position + seconds, self.generation),
+            Event::Edit(true) => open.start_editing(self.generation),
+            Event::Edit(false) => {
+                open.edit.take_if(|edit| !edit.saving);
+                Vec::new()
+            }
+            Event::Timeline(TimelineChange::Position(seconds)) => {
+                open.seek(seconds, self.generation)
+            }
+            Event::Timeline(TimelineChange::Start(seconds)) => {
+                open.move_edge(true, seconds, self.generation)
+            }
+            Event::Timeline(TimelineChange::End(seconds)) => {
+                open.move_edge(false, seconds, self.generation)
+            }
+            Event::Type(start, text) => {
+                if let Some(edit) = &mut open.edit {
+                    let shown = text == clips::format_time(edit.edge(start));
+                    edit.typed = (!shown).then_some((start, text));
+                }
+                Vec::new()
+            }
+            Event::EnterTime => open.enter_time(self.generation),
+            Event::SaveCopy if open.can_save() => {
+                let path = open.clip.path.clone();
+                let edit = open.edit.as_mut().expect("something to save");
+                edit.saving = true;
+                vec![Work::Trim(self.opened, path, edit.range)]
+            }
+            Event::SaveCopy => Vec::new(),
+            Event::Trimmed(opened, saved) => {
+                if opened == self.opened {
+                    if saved {
+                        open.edit = None;
+                    } else if let Some(edit) = &mut open.edit {
+                        edit.saving = false;
+                    }
+                }
+                Vec::new()
+            }
             Event::Release(path) if path == open.clip.path => {
                 self.generation += 1;
                 open.release()
             }
             Event::Kept(path) if path == open.clip.path => {
                 open.released = false;
-                open.load(self.generation).into_iter().collect()
+                open.resume(self.generation)
             }
             Event::Renamed(old, new) if old == open.clip.path => {
                 open.clip.path = new;
                 open.released = false;
-                open.load(self.generation).into_iter().collect()
+                open.resume(self.generation)
             }
             Event::Release(_) | Event::Kept(_) | Event::Renamed(..) => Vec::new(),
             Event::Found(Some(clip)) => {
@@ -170,6 +247,8 @@ impl Details {
                 open.released = false;
                 open.info = None;
                 open.problem = None;
+                open.edit = None;
+                open.strip.clear();
                 if open.clip.screenshot() {
                     open.image = None;
                 }
@@ -205,12 +284,14 @@ impl Details {
     /// The heading and the content below it. None if no clip is open.
     pub fn view(&self, favorite: bool, context: &mut ViewContext<Shell>) -> Option<(View, View)> {
         let open = self.open.as_ref();
-        let target = open.map(|open| (self.opened, open.has_player()));
+        let target = open.map(|open| (self.opened, open.has_player(), open.edit.is_some()));
         let (play_button, picture) = (self.play_button.clone(), self.picture.clone());
         context.use_effect("details focus", target, move || {
             _ = match target? {
-                (_, true) => play_button.request_focus(),
-                (_, false) => picture.request_focus(),
+                // The trim strip takes the focus itself.
+                (_, _, true) => return None,
+                (_, true, _) => play_button.request_focus(),
+                (_, false, _) => picture.request_focus(),
             };
             None
         });
@@ -219,6 +300,21 @@ impl Details {
             open.heading(favorite, context),
             open.content(&self.play_button, &self.picture, context),
         ))
+    }
+}
+
+impl Edit {
+    /// The start, or else the end.
+    fn edge(&self, start: bool) -> f64 {
+        if start { self.range.0 } else { self.range.1 }
+    }
+
+    /// The text in the box of the start (or else the end) time.
+    fn text(&self, start: bool) -> String {
+        match &self.typed {
+            Some((edge, text)) if *edge == start => text.clone(),
+            _ => clips::format_time(self.edge(start)),
+        }
     }
 }
 
@@ -250,11 +346,73 @@ impl Open {
         Some(Work::Frame(id, path(), seconds))
     }
 
+    fn load_strip(&mut self, id: u32) -> Option<Work> {
+        if self.edit.is_none() || self.strip_loading || self.released {
+            return None;
+        }
+        let info = self.info.as_ref()?;
+        let times = filmstrip_times(info.duration, &info.keyframes);
+        let &seconds = times.get(self.strip.len())?;
+        self.strip_loading = true;
+        Some(Work::Strip(id, self.clip.path.clone(), seconds))
+    }
+
+    /// Loads what is missing after the file was in use.
+    fn resume(&mut self, id: u32) -> Vec<Work> {
+        let work = self.load(id).into_iter();
+        work.chain(self.load_strip(id)).collect()
+    }
+
+    fn start_editing(&mut self, id: u32) -> Vec<Work> {
+        if self.info.is_none() || self.edit.is_some() {
+            return Vec::new();
+        }
+        self.edit = Some(Edit {
+            range: (0.0, self.duration()),
+            typed: None,
+            saving: false,
+        });
+        self.load_strip(id).into_iter().collect()
+    }
+
+    /// Moves the start, or else the end, and shows the picture there.
+    fn move_edge(&mut self, start: bool, seconds: f64, id: u32) -> Vec<Work> {
+        let duration = self.duration();
+        let Some(edit) = self.edit.as_mut().filter(|edit| !edit.saving) else {
+            return Vec::new();
+        };
+        edit.typed.take_if(|(edge, _)| *edge == start);
+        let range = set_edge(edit.range, start, seconds, duration);
+        if range == edit.range {
+            return Vec::new();
+        }
+        edit.range = range;
+        let seconds = edit.edge(start);
+        self.seek(seconds, id)
+    }
+
+    fn enter_time(&mut self, id: u32) -> Vec<Work> {
+        let typed = self.edit.as_mut().and_then(|edit| edit.typed.take());
+        match typed.map(|(start, text)| (start, clips::parse_time(&text))) {
+            Some((start, Some(seconds))) => self.move_edge(start, seconds, id),
+            _ => Vec::new(),
+        }
+    }
+
+    fn can_save(&self) -> bool {
+        self.edit.as_ref().is_some_and(|edit| {
+            let (start, end) = edit.range;
+            let whole = start <= END_TOLERANCE && end >= self.duration() - END_TOLERANCE;
+            !whole && !edit.saving && !self.released && end - start > MIN_TRIM / 2.0
+        })
+    }
+
     /// Stops using the file. What was loading can be loaded again.
     fn release(&mut self) -> Vec<Work> {
         self.wanted = self.wanted.or(self.decoding.take());
         self.playing = false;
         self.released = true;
+        self.strip_loading = false;
         self.close_player()
     }
 
@@ -303,6 +461,11 @@ impl Open {
                 self.problem = Some(format!("Couldn't open this screenshot: {e}"));
                 Vec::new()
             }
+            Loaded::Strip(picture) => {
+                self.strip_loading = false;
+                self.strip.push(picture);
+                self.load_strip(id).into_iter().collect()
+            }
             Loaded::Player(event) if self.player => self.played(event),
             Loaded::Player(_) => Vec::new(),
         }
@@ -320,6 +483,10 @@ impl Open {
                 self.settled |= self.playing == playing;
                 if self.settled && !self.sought {
                     self.position = time.min(self.duration());
+                    let end = self.edit.as_ref().map(|edit| edit.range.1);
+                    if let Some(end) = end.filter(|&end| self.playing && time >= end) {
+                        return self.pause_at(end);
+                    }
                 }
             }
             PlayerEvent::Error(e) => {
@@ -329,6 +496,20 @@ impl Open {
             }
         }
         Vec::new()
+    }
+
+    /// Pauses the open player and shows the picture at a time.
+    fn pause_at(&mut self, seconds: f64) -> Vec<Work> {
+        let mut work = Vec::new();
+        self.position = seconds;
+        self.sought = true;
+        if self.playing {
+            self.playing = false;
+            self.settled = false;
+            work.push(Work::Pause);
+        }
+        work.push(Work::Seek(seconds));
+        work
     }
 
     fn toggle_play(&mut self, id: u32) -> Vec<Work> {
@@ -358,8 +539,10 @@ impl Open {
         self.problem = None;
         self.wanted = None;
         self.settled = false;
-        if self.position >= self.duration() {
-            self.position = 0.0;
+        let whole = (0.0, self.duration());
+        let (start, end) = self.edit.as_ref().map_or(whole, |edit| edit.range);
+        if !(start..end).contains(&self.position) {
+            self.position = start;
             self.sought = true;
         }
         if !self.player {
@@ -382,21 +565,14 @@ impl Open {
         if self.info.is_none() || self.clip.screenshot() {
             return Vec::new();
         }
-        self.position = seconds.clamp(0.0, self.duration());
-        self.sought = true;
-        let mut work = Vec::new();
+        let seconds = seconds.clamp(0.0, self.duration());
         if self.player {
-            if self.playing {
-                self.playing = false;
-                self.settled = false;
-                work.push(Work::Pause);
-            }
-            work.push(Work::Seek(self.position));
-        } else {
-            self.wanted = Some(self.position);
-            work.extend(self.load(id));
+            return self.pause_at(seconds);
         }
-        work
+        self.position = seconds;
+        self.sought = true;
+        self.wanted = Some(seconds);
+        self.load(id).into_iter().collect()
     }
 
     fn details(&self) -> String {
@@ -424,11 +600,21 @@ impl Open {
         } else {
             ("Add to favorites", Symbol::OutlineStar)
         };
+        let mut primary = vec![
+            button(favorite_label, favorite_icon, CardAction::Favorite),
+            button("Copy", Symbol::Copy, CardAction::Copy),
+        ];
+        if self.has_player() {
+            primary.push(
+                AppBarButton::new()
+                    .label("Edit")
+                    .icon(Symbol::Edit)
+                    .is_enabled(self.info.is_some() && self.edit.is_none())
+                    .on_click(context.callback(|()| Message::Details(Event::Edit(true)))),
+            );
+        }
         let commands = CommandBar::new()
-            .primary_commands((
-                button(favorite_label, favorite_icon, CardAction::Favorite),
-                button("Copy", Symbol::Copy, CardAction::Copy),
-            ))
+            .primary_commands(primary.into_iter().map(View::from).collect::<Vec<_>>())
             .secondary_commands((
                 button("Rename", Symbol::Rename, CardAction::Rename),
                 button(platform::REVEAL_LABEL, Symbol::Folder, CardAction::Reveal),
@@ -493,6 +679,7 @@ impl Open {
         let mut focusable = Border::new()
             .element_ref(picture)
             .is_tab_stop(!self.has_player())
+            .on_preview_key_down(on_key(Focus::Player, context))
             .content(Grid::new().keyed_children(layers));
         if !self.has_player() {
             focusable = focusable.automation_name(name);
@@ -501,14 +688,14 @@ impl Open {
         if self.has_player() {
             parts.push(keyed("player", self.player(play_button, context)));
         }
-        let content = Grid::new()
-            .rows([GridLength::STAR, GridLength::Auto])
+        if let Some(edit) = &self.edit {
+            parts.push(keyed("trim", self.trim(edit, context)));
+        }
+        Grid::new()
+            .rows([GridLength::STAR, GridLength::Auto, GridLength::Auto])
             .margin(Thickness::new(0.0, 16.0, 0.0, PAGE_MARGIN))
             .row_spacing(12.0)
-            .keyed_children(parts);
-        Border::new()
-            .on_preview_key_down(on_key(Focus::Player, context))
-            .content(content)
+            .keyed_children(parts)
             .into()
     }
 
@@ -520,33 +707,134 @@ impl Open {
         };
         let duration = self.duration();
         let time = |seconds| clips::format_duration(seconds);
-        Grid::new()
-            .grid_row(1)
-            .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
-            .column_spacing(12.0)
-            .children((
+        let play = Border::new()
+            .vertical_alignment(VerticalAlignment::Center)
+            .on_preview_key_down(on_key(Focus::Player, context))
+            .content(
                 Button::new()
                     .element_ref(play_button)
                     .automation_name(label)
                     .on_click(context.callback(|()| Message::Details(Event::TogglePlay)))
                     .content(FontIcon::new().glyph(glyph).font_size(16.0))
                     .tooltip(label),
-                Slider::new()
+            );
+        let position = if let Some(edit) = &self.edit {
+            let strip = View::component::<Timeline>(TimelineInput {
+                duration,
+                range: edit.range,
+                position: self.position,
+                frames: self.strip.clone(),
+                is_enabled: !edit.saving,
+                on_change: context.callback(|change| Message::Details(Event::Timeline(change))),
+            });
+            keyed(
+                "strip",
+                Border::new()
                     .grid_column(1)
-                    .automation_name("Position in seconds")
-                    .step_frequency(0.1)
-                    .maximum(duration)
-                    .value(self.position)
-                    .is_enabled(self.info.is_some())
+                    .on_preview_key_down(on_key(Focus::Strip, context))
+                    .content(strip),
+            )
+        } else {
+            let slider = Slider::new()
+                .automation_name("Position in seconds")
+                .step_frequency(0.1)
+                .maximum(duration)
+                .value(self.position)
+                .is_enabled(self.info.is_some())
+                .on_value_changed(
+                    context.callback(|seconds| Message::Details(Event::Seek(seconds))),
+                );
+            keyed(
+                "position",
+                Border::new()
+                    .grid_column(1)
                     .vertical_alignment(VerticalAlignment::Center)
-                    .on_value_changed(
-                        context.callback(|seconds| Message::Details(Event::Seek(seconds))),
-                    ),
-                TextBlock::new()
-                    .grid_column(2)
-                    .text(format!("{} / {}", time(self.position), time(duration)))
-                    .vertical_alignment(VerticalAlignment::Center),
-            ))
+                    .on_preview_key_down(on_key(Focus::Player, context))
+                    .content(slider),
+            )
+        };
+        let time = TextBlock::new()
+            .grid_column(2)
+            .text(format!("{} / {}", time(self.position), time(duration)))
+            .vertical_alignment(VerticalAlignment::Center);
+        Grid::new()
+            .grid_row(1)
+            .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+            .column_spacing(12.0)
+            .keyed_children([keyed("play", play), position, keyed("time", time)])
+            .into()
+    }
+
+    /// The exact times of the part to save, and the buttons to do so.
+    fn trim(&self, edit: &Edit, context: &ViewContext<Shell>) -> View {
+        let label = |text: &str| {
+            TextBlock::new()
+                .text(text)
+                .vertical_alignment(VerticalAlignment::Center)
+        };
+        let time_box = |start: bool, name: &str| {
+            let enter = context.callback(|()| Message::Details(Event::EnterTime));
+            let left = enter.clone();
+            Border::new()
+                .on_preview_key_down(RoutedCallback::new(move |event: KeyEventInfo| {
+                    let entered = event.key == VirtualKey::ENTER;
+                    if entered {
+                        enter.call(());
+                    }
+                    entered
+                }))
+                .on_lost_focus(move |_| left.call(()))
+                .content(
+                    TextBox::new()
+                        .automation_name(name)
+                        .width(96.0)
+                        .text(edit.text(start))
+                        .is_enabled(!edit.saving)
+                        .on_text_changed(context.callback(move |text: Rc<str>| {
+                            Message::Details(Event::Type(start, text.to_string()))
+                        })),
+                )
+        };
+        let (start, end) = edit.range;
+        let times = StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(8.0)
+            .children((
+                label("Start"),
+                time_box(true, "Start time"),
+                label("End"),
+                time_box(false, "End time"),
+                label(&format!("{:.1} s selected", end - start)).opacity(SECONDARY_OPACITY),
+            ));
+        let buttons = StackPanel::new()
+            .grid_column(1)
+            .orientation(Orientation::Horizontal)
+            .spacing(8.0)
+            .children((
+                Button::new()
+                    .content("Cancel")
+                    .is_enabled(!edit.saving)
+                    .on_click(context.callback(|()| Message::Details(Event::Edit(false)))),
+                Button::new()
+                    .style(ButtonStyle::Accent)
+                    .content(if edit.saving {
+                        "Saving…"
+                    } else {
+                        "Save copy"
+                    })
+                    .is_enabled(self.can_save())
+                    .on_click(context.callback(|()| Message::Details(Event::SaveCopy)))
+                    .tooltip("The copy may start slightly before the chosen time"),
+            ));
+        Border::new()
+            .grid_row(2)
+            .on_preview_key_down(on_key(Focus::Trim, context))
+            .content(
+                Grid::new()
+                    .columns([GridLength::STAR, GridLength::Auto])
+                    .column_spacing(12.0)
+                    .children((times, buttons)),
+            )
             .into()
     }
 }
@@ -577,6 +865,19 @@ pub fn read(path: &Path) -> Loaded {
 pub fn decode(path: &Path, seconds: f64) -> Loaded {
     let frame = frame_at(path, seconds, VIDEO_WIDTH);
     Loaded::Frame(frame.map(Bgra::from).map_err(text))
+}
+
+pub fn decode_strip(path: &Path, seconds: f64) -> Loaded {
+    let frame = frame_at(path, seconds, STRIP_WIDTH).ok();
+    let png = frame.and_then(|frame| thumbnail::png(&frame).ok());
+    Loaded::Strip(png.map(EncodedImage::new))
+}
+
+/// Saves a part of a clip next to it. Returns the new file and its length in seconds.
+pub fn save_copy(path: &Path, (start, end): (f64, f64)) -> Result<(PathBuf, f64), String> {
+    let copy = clips::sibling_path(path, "trim");
+    let from = media::trim::trim(path, &copy, start, end).map_err(text)?;
+    Ok((copy, end - from))
 }
 
 pub fn decode_photo(path: &Path) -> Loaded {
@@ -887,6 +1188,171 @@ mod tests {
         let work = loaded(&mut details, Loaded::Frame(Ok(picture())));
         assert_eq!(work, [frame(3.0)]);
         assert_eq!(loaded(&mut details, Loaded::Frame(Ok(picture()))), []);
+    }
+
+    /// `ready`, with the part from 10 to 20 seconds chosen and the strip not loading.
+    fn editing() -> Details {
+        let mut details = ready();
+        details.handle(Event::Edit(true));
+        while !loaded(&mut details, Loaded::Strip(None)).is_empty() {}
+        details.handle(Event::Timeline(TimelineChange::Start(10.0)));
+        details.handle(Event::Timeline(TimelineChange::End(20.0)));
+        loaded(&mut details, Loaded::Frame(Ok(picture())));
+        loaded(&mut details, Loaded::Frame(Ok(picture())));
+        details
+    }
+
+    fn range(details: &Details) -> Option<(f64, f64)> {
+        let edit = details.open.as_ref()?.edit.as_ref()?;
+        Some(edit.range)
+    }
+
+    #[test]
+    fn editing_starts_with_the_whole_clip_and_loads_the_strip_in_turn() {
+        let mut details = ready();
+        let id = details.generation;
+        let work = details.handle(Event::Edit(true));
+        assert_eq!(range(&details), Some((0.0, 60.0)));
+        assert_eq!(work, [Work::Strip(id, "a.mp4".into(), 0.1)]);
+        let mut pictures = 1;
+        let image = || Some(EncodedImage::new(vec![1]));
+        while !loaded(&mut details, Loaded::Strip(image())).is_empty() {
+            pictures += 1;
+        }
+        let strip = &details.open.as_ref().unwrap().strip;
+        assert_eq!((pictures, strip.len()), (12, 12));
+        assert!(strip.iter().all(Option::is_some));
+
+        details.handle(Event::Edit(false));
+        assert_eq!(range(&details), None);
+        assert_eq!(details.handle(Event::Edit(true)), []);
+    }
+
+    #[test]
+    fn a_strip_interrupted_by_a_rename_goes_on() {
+        let mut details = ready();
+        details.handle(Event::Edit(true));
+        loaded(&mut details, Loaded::Strip(None));
+        details.handle(Event::Release("a.mp4".into()));
+        let work = details.handle(Event::Renamed("a.mp4".into(), "b.mp4".into()));
+        let id = details.generation;
+        assert_eq!(work, [Work::Strip(id, "b.mp4".into(), 0.1)]);
+        assert_eq!(details.open.as_ref().unwrap().strip.len(), 1);
+    }
+
+    #[test]
+    fn only_a_readable_clip_can_be_edited() {
+        let mut details = Details::default();
+        details.open(clip("a.png"));
+        details.handle(Event::Edit(true));
+        assert_eq!(range(&details), None);
+        details.open(clip("a.mp4"));
+        details.handle(Event::Edit(true));
+        assert_eq!(range(&details), None);
+        assert_eq!(details.handle(Event::SaveCopy), []);
+    }
+
+    #[test]
+    fn moving_a_handle_shows_its_frame() {
+        let mut details = editing();
+        let id = details.generation;
+        let work = details.handle(Event::Timeline(TimelineChange::End(25.0)));
+        assert_eq!(work, [Work::Frame(id, "a.mp4".into(), 25.0)]);
+        assert_eq!(range(&details), Some((10.0, 25.0)));
+        let work = details.handle(Event::Timeline(TimelineChange::End(25.0)));
+        assert_eq!(work, []);
+        details.handle(Event::Timeline(TimelineChange::Start(40.0)));
+        assert_eq!(range(&details), Some((24.9, 25.0)));
+        assert_eq!(position(&details), 24.9);
+        details.handle(Event::Timeline(TimelineChange::Position(5.0)));
+        assert_eq!(range(&details), Some((24.9, 25.0)));
+        assert_eq!(position(&details), 5.0);
+    }
+
+    #[test]
+    fn playback_stays_inside_the_range() {
+        let mut details = editing();
+        details.handle(Event::Seek(5.0));
+        let work = details.handle(Event::TogglePlay);
+        assert!(work.ends_with(&[Work::Seek(10.0), Work::Play]));
+        assert_eq!(status(&mut details, 10.5, true), []);
+        let work = status(&mut details, 20.1, true);
+        assert_eq!(work, [Work::Pause, Work::Seek(20.0)]);
+        assert!(!is_playing(&details));
+        assert_eq!(position(&details), 20.0);
+        status(&mut details, 20.2, false);
+        assert_eq!(position(&details), 20.0);
+
+        let work = details.handle(Event::TogglePlay);
+        assert_eq!(work, [Work::Seek(10.0), Work::Play]);
+        status(&mut details, 11.0, true);
+        details.handle(Event::Edit(false));
+        assert_eq!(status(&mut details, 21.0, true), []);
+        assert!(is_playing(&details));
+    }
+
+    #[test]
+    fn typed_times_are_used_once_entered() {
+        let mut details = editing();
+        details.handle(Event::Type(true, "0:12.5".into()));
+        assert_eq!(range(&details), Some((10.0, 20.0)));
+        assert_eq!(details.handle(Event::EnterTime).len(), 1);
+        assert_eq!(range(&details), Some((12.5, 20.0)));
+        assert_eq!(position(&details), 12.5);
+        assert_eq!(details.handle(Event::EnterTime), []);
+
+        details.handle(Event::Type(false, "soon".into()));
+        assert_eq!(details.handle(Event::EnterTime), []);
+        assert_eq!(range(&details), Some((12.5, 20.0)));
+        let edit = details.open.as_ref().unwrap().edit.as_ref().unwrap();
+        assert_eq!(edit.typed, None);
+    }
+
+    #[test]
+    fn showing_a_time_does_not_round_it() {
+        let mut details = editing();
+        details.handle(Event::Type(true, "12.25".into()));
+        details.handle(Event::EnterTime);
+        details.handle(Event::Type(true, "0:12.3".into()));
+        details.handle(Event::EnterTime);
+        assert_eq!(range(&details), Some((12.25, 20.0)));
+    }
+
+    #[test]
+    fn a_copy_is_saved_once_and_ends_editing() {
+        let mut details = editing();
+        let saving = Work::Trim(details.opened, "a.mp4".into(), (10.0, 20.0));
+        assert_eq!(details.handle(Event::SaveCopy), [saving]);
+        assert_eq!(details.handle(Event::SaveCopy), []);
+        details.handle(Event::Edit(false));
+        details.handle(Event::Timeline(TimelineChange::Start(1.0)));
+        assert_eq!(range(&details), Some((10.0, 20.0)));
+
+        details.handle(Event::Trimmed(details.opened - 1, true));
+        assert!(range(&details).is_some());
+        details.handle(Event::Trimmed(details.opened, false));
+        assert_eq!(details.handle(Event::SaveCopy).len(), 1);
+        details.handle(Event::Trimmed(details.opened, true));
+        assert_eq!(range(&details), None);
+    }
+
+    #[test]
+    fn the_whole_clip_is_not_copied() {
+        let mut details = ready();
+        details.handle(Event::Edit(true));
+        assert_eq!(details.handle(Event::SaveCopy), []);
+        details.handle(Event::Timeline(TimelineChange::Start(0.1)));
+        assert_eq!(details.handle(Event::SaveCopy).len(), 1);
+    }
+
+    #[test]
+    fn a_file_replaced_by_another_ends_editing() {
+        let mut details = editing();
+        let mut new = clip("a.mp4");
+        new.size = 2048;
+        details.handle(Event::Found(Some(new)));
+        let open = details.open.as_ref().unwrap();
+        assert!(open.edit.is_none() && open.strip.is_empty());
     }
 
     #[test]

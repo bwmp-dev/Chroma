@@ -72,6 +72,8 @@ pub enum Action {
     StartRecorder,
     SaveClip,
     Screenshot,
+    /// Saving a part of a clip. The notice is about the new clip, if it was saved.
+    Trim,
     Clip(ClipAction),
 }
 
@@ -208,6 +210,8 @@ pub enum Message {
     Key(Command),
     Library(grid::Event),
     Details(details::Event),
+    /// The page and the clip it was asked on, and the new clip with its length in seconds.
+    Trimmed(u32, PathBuf, Result<(PathBuf, f64), String>),
     Settings(settings::Event),
 }
 
@@ -320,7 +324,10 @@ impl Component for Shell {
             Message::DismissNotice(action) => _ = self.notices.0.remove(&action),
             Message::Key(Command::Search) => self.focus_search(context),
             Message::Key(Command::Settings) => self.toggle_settings(context),
-            Message::Key(Command::Back) => {
+            Message::Key(Command::Cancel) if self.details.is_editing() => {
+                self.update_details(details::Event::Edit(false), context);
+            }
+            Message::Key(Command::Back | Command::Cancel) => {
                 if self.details.path().is_some() {
                     self.close_details(context);
                     self.return_to_library(context);
@@ -343,6 +350,21 @@ impl Component for Shell {
             }
             Message::Library(event) => self.update_library(event, context),
             Message::Details(event) => self.update_details(event, context),
+            Message::Trimmed(opened, clip, result) => {
+                let saved = result.is_ok();
+                let (clip, result) = match result {
+                    Ok((copy, seconds)) => {
+                        let label = recorder::saved_label(&copy);
+                        (copy, Ok(Some(format!("{label} ({seconds:.1} s)"))))
+                    }
+                    Err(e) => (clip, Err(format!("Couldn't save the copy: {e}"))),
+                };
+                self.notices.finish(Action::Trim, Some(clip), result);
+                self.update_details(details::Event::Trimmed(opened, saved), context);
+                if saved {
+                    self.update_library(grid::Event::Session(session::Event::Refresh), context);
+                }
+            }
             Message::Settings(event) => match self.settings.handle(event) {
                 Some(Work::SaveAutostart(enabled)) => {
                     context.spawn_background(move |_| {
@@ -565,6 +587,15 @@ impl Shell {
                     self.player.iter().for_each(|player| player.seek(seconds));
                 }
                 details::Work::ClosePlayer => self.player = None,
+                details::Work::Strip(id, path, seconds) => {
+                    load(id, Box::new(move || details::decode_strip(&path, seconds)));
+                }
+                details::Work::Trim(opened, path, range) => {
+                    context.spawn_background(move |_| {
+                        let result = details::save_copy(&path, range);
+                        Message::Trimmed(opened, path, result)
+                    });
+                }
                 details::Work::Leave(notice) => {
                     if let Some((path, notice)) = notice {
                         self.notices.finish(
@@ -770,13 +801,28 @@ impl Shell {
             ));
         }
         for (&action, notice) in &self.notices.0 {
+            let bar = InfoBar::new()
+                .severity(notice.severity)
+                .message(&notice.text)
+                .is_open(true)
+                .on_closed(context.callback(move |()| Message::DismissNotice(action)));
+            let saved = notice.clip.as_ref().filter(|path| {
+                let found = || matches!(self.library.find(path), Some(Some(_)));
+                action == Action::Trim && self.details.path() != Some(path) && found()
+            });
+            // InfoBar has a place for a button, but windows-reactor doesn't offer it.
+            let open = saved.cloned().map(|path| {
+                let button = Button::new().grid_column(1).content("Open").on_click(
+                    context.callback(move |()| card_message(CardAction::Open(path.clone()))),
+                );
+                keyed("open", button)
+            });
             bars.push(keyed(
                 format!("{action:?}"),
-                InfoBar::new()
-                    .severity(notice.severity)
-                    .message(&notice.text)
-                    .is_open(true)
-                    .on_closed(context.callback(move |()| Message::DismissNotice(action))),
+                Grid::new()
+                    .columns([GridLength::STAR, GridLength::Auto])
+                    .column_spacing(8.0)
+                    .keyed_children([keyed("bar", bar)].into_iter().chain(open)),
             ));
         }
         for (action, error) in self.settings.errors() {

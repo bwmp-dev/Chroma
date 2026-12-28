@@ -14,6 +14,7 @@ mod windows {
     mod settings;
     pub mod shell;
     mod surface;
+    mod timeline;
 }
 
 #[cfg(windows)]
