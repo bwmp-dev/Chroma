@@ -16,6 +16,9 @@ pub enum Command {
     Rename,
     Delete,
     Copy,
+    /// Return from a clip's page to the library.
+    Back,
+    PlayPause,
 }
 
 impl Command {
@@ -34,6 +37,10 @@ pub enum Focus {
     Favorite,
     /// Elsewhere on a library page.
     Page,
+    /// The command bar of a clip's page, which has its own arrow keys.
+    Commands,
+    /// Elsewhere on a clip's page.
+    Player,
     /// Anywhere else, such as while typing in the search box.
     Elsewhere,
 }
@@ -45,6 +52,7 @@ fn command(key: VirtualKey, modifiers: InputModifiers, focus: Focus) -> Option<C
     let command = match (modifiers, key) {
         (CONTROL, VirtualKey::F) => return Some(Command::Search),
         (CONTROL, COMMA) => return Some(Command::Settings),
+        (InputModifiers::ALT, VirtualKey::LEFT) => return Some(Command::Back),
         (CONTROL, VirtualKey::C) => Command::Copy,
         (NONE, VirtualKey::LEFT) => Command::Move(Direction::Previous),
         (NONE, VirtualKey::RIGHT) => Command::Move(Direction::Next),
@@ -53,13 +61,19 @@ fn command(key: VirtualKey, modifiers: InputModifiers, focus: Focus) -> Option<C
         (NONE, VirtualKey::ENTER) if focus == Focus::Card => Command::Open,
         (NONE, VirtualKey::DELETE) => Command::Delete,
         (NONE, F2) => Command::Rename,
+        (NONE, VirtualKey::ESCAPE) => Command::Back,
+        (NONE, VirtualKey::SPACE) => Command::PlayPause,
         _ => return None,
     };
-    match focus {
-        Focus::Card | Focus::Favorite => Some(command),
-        Focus::Page => matches!(command, Command::Move(_)).then_some(command),
-        Focus::Dialog | Focus::Elsewhere => None,
-    }
+    let file = matches!(command, Command::Rename | Command::Delete | Command::Copy);
+    let runs = match focus {
+        Focus::Card | Focus::Favorite => !matches!(command, Command::Back | Command::PlayPause),
+        Focus::Page => matches!(command, Command::Move(_)),
+        Focus::Commands => file || command == Command::Back,
+        Focus::Player => !matches!(command, Command::Move(Direction::Up | Direction::Down)),
+        Focus::Dialog | Focus::Elsewhere => false,
+    };
+    runs.then_some(command)
 }
 
 /// Runs the commands of the keys pressed within an element, before its own keys.
@@ -117,6 +131,30 @@ mod tests {
             command(VirtualKey::DELETE, NONE, Focus::Favorite),
             Some(Command::Delete)
         );
+    }
+
+    #[test]
+    fn a_clips_page_keeps_the_keys_of_its_controls() {
+        let left = Command::Move(Direction::Previous);
+        for (key, on_page, on_commands) in [
+            (VirtualKey::SPACE, Some(Command::PlayPause), None),
+            (VirtualKey::LEFT, Some(left), None),
+            (VirtualKey::UP, None, None),
+            (VirtualKey::ENTER, None, None),
+            (F2, Some(Command::Rename), Some(Command::Rename)),
+            (VirtualKey::ESCAPE, Some(Command::Back), Some(Command::Back)),
+        ] {
+            assert_eq!(command(key, NONE, Focus::Player), on_page);
+            assert_eq!(command(key, NONE, Focus::Commands), on_commands);
+        }
+        for key in [VirtualKey::SPACE, VirtualKey::ESCAPE] {
+            assert_eq!(command(key, NONE, Focus::Card), None);
+            assert_eq!(command(key, NONE, Focus::Elsewhere), None);
+        }
+        let alt_left = |focus| command(VirtualKey::LEFT, InputModifiers::ALT, focus);
+        assert_eq!(alt_left(Focus::Player), Some(Command::Back));
+        assert_eq!(alt_left(Focus::Elsewhere), Some(Command::Back));
+        assert_eq!(alt_left(Focus::Dialog), None);
     }
 
     #[test]

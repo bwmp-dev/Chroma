@@ -57,6 +57,7 @@ pub fn fit(image: (u32, u32), area: (f64, f64)) -> Option<Placement> {
 
 impl Placement {
     /// The image pixel under a point of the area, or nothing outside the image.
+    #[cfg_attr(not(test), expect(dead_code, reason = "annotations will use it"))]
     pub fn to_image(self, x: f64, y: f64) -> Option<(u32, u32)> {
         let (x, y) = ((x - self.x) / self.width, (y - self.y) / self.height);
         let inside = 0.0..=1.0;

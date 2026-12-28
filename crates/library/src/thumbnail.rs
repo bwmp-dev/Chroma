@@ -96,17 +96,31 @@ pub fn load(clip: &Clip, width: u32) -> Thumbnail {
 }
 
 fn photo_frame(path: &Path, width: u32) -> Result<Frame> {
-    let image = DynamicImage::ImageRgba8(decode_photo(path)?)
-        .thumbnail(width, width)
-        .into_rgba8();
+    let image = DynamicImage::ImageRgba8(decode_photo(path)?).thumbnail(width, width);
+    Ok(bgra_frame(image))
+}
+
+/// Decodes a photo, scaled down if a side is longer than `longest`. With its size in the file.
+pub fn photo(path: &Path, longest: u32) -> Result<(Frame, (u32, u32))> {
+    let image = decode_photo(path)?;
+    let size = image.dimensions();
+    let mut image = DynamicImage::ImageRgba8(image);
+    if size.0.max(size.1) > longest {
+        image = image.thumbnail(longest, longest);
+    }
+    Ok((bgra_frame(image), size))
+}
+
+fn bgra_frame(image: DynamicImage) -> Frame {
+    let image = image.into_rgba8();
     let (width, height) = image.dimensions();
     let mut bgra = image.into_raw();
     swap_red_blue(&mut bgra);
-    Ok(Frame {
+    Frame {
         width,
         height,
         bgra,
-    })
+    }
 }
 
 pub fn decode_photo(path: &Path) -> Result<RgbaImage> {

@@ -9,6 +9,8 @@ library.workspace = true
 protocol.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+anyhow.workspace = true
+media.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 windows-core = { version = "=0.101.0", default-features = false }
 windows-reactor = "=0.101.0"

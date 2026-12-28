@@ -4,14 +4,16 @@ use std::rc::Rc;
 use std::thread;
 use std::time::Duration;
 
-use library::browse::Filter;
+use library::browse::{Direction, Filter};
 use library::recorder::{self, Capture, RecorderState, query_status};
 use library::session::{self, ClipAction};
 use library::{clips, platform, thumbnail};
+use media::player::{Player, PlayerEvent};
 use protocol::Mode;
 use windows_reactor::*;
 
 use super::card::CardAction;
+use super::details::{self, Details, Loaded};
 use super::keys::{self, Command, Focus};
 use super::library::{self as grid, Library};
 use super::settings::{self, Settings, Work};
@@ -170,6 +172,9 @@ pub struct Shell {
     notices: Notices,
     saving_clip: bool,
     library: Library,
+    /// Covers the library page while a clip is open.
+    details: Details,
+    player: Option<Player>,
     settings: Settings,
     narrow: bool,
     /// Whether the user opened the pane while it is hidden at narrow widths.
@@ -202,6 +207,7 @@ pub enum Message {
     DismissNotice(Action),
     Key(Command),
     Library(grid::Event),
+    Details(details::Event),
     Settings(settings::Event),
 }
 
@@ -222,6 +228,8 @@ impl Component for Shell {
             library: Library::new(
                 context.callback(|action| Message::Library(grid::Event::Card(action))),
             ),
+            details: Details::default(),
+            player: None,
             settings: Settings::default(),
             narrow: false,
             pane_open: false,
@@ -252,6 +260,7 @@ impl Component for Shell {
             Message::Navigate(None) => {}
             Message::Search(text) => {
                 self.search = text;
+                self.close_details(context);
                 self.show_library(context);
             }
             Message::Resized(size) => {
@@ -311,8 +320,29 @@ impl Component for Shell {
             Message::DismissNotice(action) => _ = self.notices.0.remove(&action),
             Message::Key(Command::Search) => self.focus_search(context),
             Message::Key(Command::Settings) => self.toggle_settings(context),
-            Message::Key(_) => {}
+            Message::Key(Command::Back) => {
+                if self.details.path().is_some() {
+                    self.close_details(context);
+                    self.return_to_library(context);
+                }
+            }
+            Message::Key(Command::PlayPause) => {
+                self.update_details(details::Event::TogglePlay, context);
+            }
+            Message::Key(Command::Move(direction)) => {
+                let step = match direction {
+                    Direction::Previous | Direction::Up => -details::STEP,
+                    Direction::Next | Direction::Down => details::STEP,
+                };
+                self.update_details(details::Event::Step(step), context);
+            }
+            Message::Key(command) => {
+                if let Some(action) = self.details.action(command) {
+                    self.update_library(grid::Event::Card(action), context);
+                }
+            }
             Message::Library(event) => self.update_library(event, context),
+            Message::Details(event) => self.update_details(event, context),
             Message::Settings(event) => match self.settings.handle(event) {
                 Some(Work::SaveAutostart(enabled)) => {
                     context.spawn_background(move |_| {
@@ -364,6 +394,8 @@ impl Component for Shell {
             .preferred_height(WindowTitleBarHeight::Tall)
             .height(TITLE_BAR_HEIGHT)
             .title(APP_NAME)
+            .is_back_button_visible(self.details.path().is_some())
+            .on_back_requested(context.callback(|()| Message::Key(Command::Back)))
             .is_pane_toggle_button_visible(narrow)
             .on_pane_toggle_requested(context.callback(|()| Message::TogglePane));
         let navigation = NavigationView::new()
@@ -431,6 +463,7 @@ impl Component for Shell {
 
 impl Shell {
     fn navigate(&mut self, page: Page, context: &ComponentContext<Self>) {
+        self.close_details(context);
         if page == Page::Settings && self.page != page {
             let read = self.settings.open();
             context.spawn_background(move |_| {
@@ -468,8 +501,82 @@ impl Shell {
     }
 
     fn update_library(&mut self, event: grid::Event, context: &ComponentContext<Self>) {
+        let done = match &event {
+            grid::Event::Session(session::Event::Renamed(old, Ok(new))) => {
+                Some(details::Event::Renamed(old.clone(), new.clone()))
+            }
+            grid::Event::Session(
+                session::Event::Renamed(path, Err(_))
+                | session::Event::Finished(ClipAction::Delete, path, Err(_)),
+            ) => Some(details::Event::Kept(path.clone())),
+            _ => None,
+        };
+        if let Some(event) = done {
+            self.update_details(event, context);
+        }
         let work = self.library.handle(event);
         self.run(work, context);
+        if let Some(found) = self.details.path().and_then(|path| self.library.find(path)) {
+            self.update_details(details::Event::Found(found), context);
+        }
+    }
+
+    fn update_details(&mut self, event: details::Event, context: &ComponentContext<Self>) {
+        let work = self.details.handle(event);
+        self.run_details(work, context);
+    }
+
+    fn close_details(&mut self, context: &ComponentContext<Self>) {
+        let work = self.details.close();
+        self.run_details(work, context);
+    }
+
+    fn return_to_library(&mut self, context: &ComponentContext<Self>) {
+        let work = self.library.focus_selected();
+        self.run(work, context);
+    }
+
+    fn run_details(&mut self, work: Vec<details::Work>, context: &ComponentContext<Self>) {
+        let load = |id, load: Box<dyn FnOnce() -> Loaded + Send>| {
+            context.spawn_background(move |_| Message::Details(details::Event::Loaded(id, load())));
+        };
+        for work in work {
+            match work {
+                details::Work::Probe(id, path) => load(id, Box::new(move || details::read(&path))),
+                details::Work::Frame(id, path, seconds) => {
+                    load(id, Box::new(move || details::decode(&path, seconds)));
+                }
+                details::Work::Photo(id, path) => {
+                    load(id, Box::new(move || details::decode_photo(&path)));
+                }
+                details::Work::OpenPlayer(id, path, tracks) => {
+                    match details::open_player(id, path, tracks, context.completion()) {
+                        Ok(player) => self.player = Some(player),
+                        Err(e) => {
+                            let error = Loaded::Player(PlayerEvent::Error(e));
+                            let event = details::Event::Loaded(id, error);
+                            _ = context.sender().send(Message::Details(event));
+                        }
+                    }
+                }
+                details::Work::Play => self.player.iter().for_each(Player::play),
+                details::Work::Pause => self.player.iter().for_each(Player::pause),
+                details::Work::Seek(seconds) => {
+                    self.player.iter().for_each(|player| player.seek(seconds));
+                }
+                details::Work::ClosePlayer => self.player = None,
+                details::Work::Leave(notice) => {
+                    if let Some((path, notice)) = notice {
+                        self.notices.finish(
+                            Action::Clip(ClipAction::Open),
+                            Some(path),
+                            Err(notice),
+                        );
+                    }
+                    self.return_to_library(context);
+                }
+            }
+        }
     }
 
     fn run(
@@ -493,6 +600,9 @@ impl Shell {
                         .finish(Action::Clip(action), Some(path), result);
                 }
                 grid::Work::Session(work) => {
+                    if let session::Work::Rename(path, _) | session::Work::Delete(path) = &work {
+                        self.update_details(details::Event::Release(path.clone()), context);
+                    }
                     context.spawn_background(move |_| {
                         session_message(session::run(work).expect("all other work has a result"))
                     });
@@ -508,6 +618,11 @@ impl Shell {
                             loaded.duration,
                         ))
                     });
+                }
+                grid::Work::Open(clip) => {
+                    self.notices.0.remove(&Action::Clip(ClipAction::Open));
+                    let work = self.details.open(clip);
+                    self.run_details(work, context);
                 }
                 grid::Work::Scroll(offset) => self.library.scroll_to(offset),
             }
@@ -527,19 +642,29 @@ impl Shell {
             .tag(key)
             .icon(icon)
             .content(page.title())
-            .is_selected(page == self.page)
+            .is_selected(page == self.page && self.details.path().is_none())
     }
 
-    fn page(&self, context: &ViewContext<Self>) -> View {
+    fn page(&self, context: &mut ViewContext<Self>) -> View {
+        let open = self.details.path();
+        let favorite = open.is_some_and(|path| self.library.is_favorite(path));
+        if let Some((heading, content)) = self.details.view(favorite, context) {
+            let mut header = vec![keyed("details heading", heading)];
+            header.extend(self.info_bars(context));
+            return page_grid()
+                .children((
+                    StackPanel::new().spacing(16.0).keyed_children(header),
+                    Grid::new()
+                        .grid_row(1)
+                        .keyed_children([keyed("details", content)]),
+                ))
+                .into();
+        }
         let heading = Grid::new()
             .columns([GridLength::STAR, GridLength::Auto])
             .min_height(36.0)
             .children((
-                TextBlock::new()
-                    .text(self.page.title())
-                    .font_size(TITLE_SIZE)
-                    .font_weight(FontWeight::SEMI_BOLD)
-                    .automation_heading_level(AutomationHeadingLevel::Level1),
+                title(self.page.title()),
                 StackPanel::new()
                     .grid_column(1)
                     .orientation(Orientation::Horizontal)
@@ -551,9 +676,7 @@ impl Shell {
         header.extend(self.info_bars(context));
         let header = StackPanel::new().spacing(16.0).keyed_children(header);
 
-        let page = Grid::new()
-            .rows([GridLength::Auto, GridLength::STAR])
-            .margin(Thickness::new(PAGE_MARGIN, 8.0, PAGE_MARGIN, 0.0));
+        let page = page_grid();
         match &self.page {
             Page::Library(_) => page
                 .children((
@@ -676,10 +799,27 @@ fn session_message(event: session::Event) -> Message {
     Message::Library(grid::Event::Session(event))
 }
 
+pub fn card_message(action: CardAction) -> Message {
+    Message::Library(grid::Event::Card(action))
+}
+
+pub fn title(text: &str) -> TextBlock {
+    TextBlock::new()
+        .text(text)
+        .font_size(TITLE_SIZE)
+        .font_weight(FontWeight::SEMI_BOLD)
+        .automation_heading_level(AutomationHeadingLevel::Level1)
+}
+
+fn page_grid() -> Grid {
+    Grid::new()
+        .rows([GridLength::Auto, GridLength::STAR])
+        .margin(Thickness::new(PAGE_MARGIN, 8.0, PAGE_MARGIN, 0.0))
+}
+
 /// Lets the arrow keys reach the clips from a part of a library page.
 fn page_keys(context: &ViewContext<Shell>, content: View) -> View {
-    let run =
-        context.callback(|command| Message::Library(grid::Event::Card(CardAction::Key(command))));
+    let run = context.callback(|command| card_message(CardAction::Key(command)));
     Border::new()
         .on_preview_key_down(keys::on_key(Focus::Page, move |command| run.call(command)))
         .content(content)

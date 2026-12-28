@@ -1062,7 +1062,9 @@ dependencies = [
 name = "chroma-native"
 version = "0.1.4"
 dependencies = [
+ "anyhow",
  "chroma-library",
+ "chroma-media",
  "chroma-protocol",
  "chrono",
  "embed-resource",

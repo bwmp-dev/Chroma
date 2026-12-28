@@ -93,6 +93,8 @@ pub enum Event {
 pub enum Work {
     Session(session::Work),
     LoadThumbnail(Clip),
+    /// Show the clip on its own page.
+    Open(Clip),
     /// Call `Library::scroll_to`.
     Scroll(f64),
 }
@@ -119,6 +121,12 @@ pub struct Library {
     loading: bool,
 
     viewport: Viewport,
+    /// The last view reported in `Event::Viewed`.
+    reported: Rc<Cell<Viewport>>,
+    /// Where the grid is scrolled to. More exact than `viewport`, which leaves out small moves.
+    offset: Rc<Cell<f64>>,
+    /// Where to scroll once the grid is shown again.
+    restore: Option<f64>,
     scroll: ElementRef<ScrollView>,
     shown: Vec<Rc<Clip>>,
     rows: Rc<Vec<GridRow>>,
@@ -140,6 +148,9 @@ impl Library {
             thumbnails: Rc::default(),
             loading: false,
             viewport: Viewport::default(),
+            reported: Rc::default(),
+            offset: Rc::default(),
+            restore: None,
             scroll: ElementRef::new(),
             shown: Vec::new(),
             rows: Rc::default(),
@@ -192,7 +203,11 @@ impl Library {
                 } else if resized {
                     self.redraw();
                 }
-                work.extend(self.scroll_to_focus());
+                let restore = self.restore.take_if(|_| viewport.extent > viewport.height);
+                work.extend(match restore {
+                    Some(offset) => Some(Work::Scroll(offset)),
+                    None => self.scroll_to_focus(),
+                });
                 work.extend(self.load_thumbnail());
             }
             Event::ThumbnailLoaded(clip, image, duration) => {
@@ -296,24 +311,35 @@ impl Library {
             CardAction::Unfocused(path) => _ = self.focused.take_if(|focused| *focused == path),
             CardAction::Key(command) if !self.dialogs.is_open() => self.key(command, work),
             CardAction::Key(_) => {}
-            CardAction::Open(path) => work.push(Work::Session(session::Work::Open(path))),
+            CardAction::Open(path) => {
+                if let Some(Some(clip)) = self.find(&path) {
+                    self.selected = Some(path);
+                    self.focus = None;
+                    self.restore = Some(self.offset.get());
+                    // The grid is shown anew afterwards, even if its size and position are the same.
+                    self.reported.set(Viewport::default());
+                    self.redraw();
+                    work.push(Work::Open(clip));
+                }
+            }
+            CardAction::OpenInApp(path) => work.push(Work::Session(session::Work::Open(path))),
             CardAction::Copy(path) => work.push(Work::Session(session::Work::Copy(path))),
             CardAction::Reveal(path) => work.push(Work::Session(session::Work::Reveal(path))),
             CardAction::Favorite(path) => self.update(session::Event::Favorite(path), work),
             CardAction::Rename(path) => {
-                if let Some(index) = self.position(&path) {
+                if let Some(Some(clip)) = self.find(&path) {
                     self.dialogs.show(Dialog::Rename {
                         path,
-                        name: self.shown[index].title().into(),
+                        name: clip.title().into(),
                         error: None,
                     });
                 }
             }
             CardAction::Delete(path) => {
-                if let Some(index) = self.position(&path) {
+                if let Some(Some(clip)) = self.find(&path) {
                     self.dialogs.show(Dialog::Delete {
                         path,
-                        title: self.shown[index].display_title(),
+                        title: clip.display_title(),
                     });
                 }
             }
@@ -335,7 +361,7 @@ impl Library {
             Command::Rename => CardAction::Rename,
             Command::Delete => CardAction::Delete,
             // `Shell` handles these.
-            Command::Search | Command::Settings => return,
+            Command::Search | Command::Settings | Command::Back | Command::PlayPause => return,
         };
         if let Some(path) = current {
             self.act(action(path), work);
@@ -426,6 +452,19 @@ impl Library {
         self.shown.iter().position(|clip| clip.path == path)
     }
 
+    /// The clip at a path, shown or not. None if the folder's contents aren't known.
+    pub fn find(&self, path: &Path) -> Option<Option<Clip>> {
+        match self.session.contents() {
+            Contents::Ready(clips) => Some(clips.iter().find(|clip| clip.path == path).cloned()),
+            Contents::MissingFolder => Some(None),
+            Contents::Loading | Contents::Failed(_) => None,
+        }
+    }
+
+    pub fn is_favorite(&self, path: &Path) -> bool {
+        browse::is_favorite(self.session.favorites(), path)
+    }
+
     /// Changes which clips are shown.
     pub fn show(&mut self, filter: &Filter, query: &str) -> Option<Work> {
         if self.session.filter() == filter && self.session.query() == query {
@@ -436,6 +475,7 @@ impl Library {
             self.viewport.offset = 0.0;
         }
         self.focus = None;
+        self.restore = None;
         self.session.show(filter, query);
         self.follow();
         self.load_thumbnail()
@@ -651,8 +691,9 @@ impl Library {
         sender: LocalSender<Message>,
     ) -> impl FnOnce() -> ElementObservation + use<> {
         let scroll = self.scroll.clone();
+        let last = Rc::clone(&self.reported);
+        let offset = Rc::clone(&self.offset);
         move || {
-            let last = Cell::new(Viewport::default());
             scroll.observe_view(move |view| {
                 let viewport = Viewport {
                     width: view.viewport_width - 2.0 * PAGE_MARGIN,
@@ -660,7 +701,11 @@ impl Library {
                     height: view.viewport_height,
                     extent: view.extent_height,
                 };
-                if viewport.width > 0.0 && viewport.differs(&last.get()) {
+                if viewport.width <= 0.0 {
+                    return;
+                }
+                offset.set(viewport.offset);
+                if viewport.differs(&last.get()) {
                     last.set(viewport);
                     _ = sender.send(Message::Library(Event::Viewed(viewport)));
                 }
@@ -1009,8 +1054,9 @@ mod tests {
         let mut library = showing(vec![clip("a.png", 1), clip("b.png", 2)]);
         library.handle(Event::Card(CardAction::Select(path("a.png"))));
         for (action, work) in [
+            (CardAction::Open as fn(_) -> _, Work::Open(clip("b.png", 2))),
             (
-                CardAction::Open as fn(_) -> _,
+                CardAction::OpenInApp,
                 Work::Session(session::Work::Open(path("b.png"))),
             ),
             (
@@ -1205,7 +1251,7 @@ mod tests {
         assert_eq!(library.selected, Some(path("2.png")));
         assert_eq!(
             key(&mut library, "0.png", Command::Open),
-            [Work::Session(session::Work::Open(path("2.png")))]
+            [Work::Open(clip("2.png", 2))]
         );
     }
 
@@ -1230,6 +1276,39 @@ mod tests {
         library.focus = None;
         let work = key(&mut library, "0.png", Command::Move(Direction::Next));
         assert!(scrolls(work).is_some_and(|offset| offset < 100.0));
+    }
+
+    #[test]
+    fn returning_from_a_clip_restores_the_scroll_position_and_focus() {
+        let view = |offset| {
+            Event::Viewed(Viewport {
+                width: WIDTH,
+                offset,
+                height: 400.0,
+                extent: 5800.0,
+            })
+        };
+        let clips = (0..90).map(|i| clip(&format!("{i}.png"), i));
+        let mut library = showing(clips.collect());
+        library.handle(view(3000.0));
+        library.offset.set(3050.0);
+        library.handle(Event::Card(CardAction::Open(path("48.png"))));
+        library.focus_selected();
+        assert_eq!(focused(&library), Some(path("48.png")));
+        let work = library.handle(view(0.0));
+        assert!(work.contains(&Work::Scroll(3050.0)));
+        let work = library.handle(view(3050.0));
+        assert!(!work.iter().any(|work| matches!(work, Work::Scroll(_))));
+    }
+
+    #[test]
+    fn a_clip_off_the_shown_page_can_still_be_renamed_and_deleted() {
+        for action in [CardAction::Rename, CardAction::Delete] {
+            let mut library = showing(vec![clip("a.png", 1)]);
+            library.show(&Filter::Favorites, "");
+            library.handle(Event::Card(action(path("a.png"))));
+            assert!(library.dialogs.is_open());
+        }
     }
 
     #[test]

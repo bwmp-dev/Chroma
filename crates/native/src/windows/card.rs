@@ -28,7 +28,9 @@ pub enum CardAction {
     FocusFailed(u32),
     /// A key was pressed on the focused card, or elsewhere on the page.
     Key(Command),
+    /// Shows the clip on its own page.
     Open(PathBuf),
+    OpenInApp(PathBuf),
     /// Adds the clip to the favorites, or removes it.
     Favorite(PathBuf),
     Copy(PathBuf),
@@ -39,8 +41,9 @@ pub enum CardAction {
 
 type ToAction = fn(PathBuf) -> CardAction;
 
-const MENU: [(&str, ToAction); 5] = [
+const MENU: [(&str, ToAction); 6] = [
     ("Open", CardAction::Open),
+    ("Open in default app", CardAction::OpenInApp),
     ("Copy", CardAction::Copy),
     (platform::REVEAL_LABEL, CardAction::Reveal),
     ("Rename", CardAction::Rename),
@@ -319,7 +322,14 @@ mod tests {
         let labels = MENU.map(|(label, _)| label);
         assert_eq!(
             labels,
-            ["Open", "Copy", "Show in Explorer", "Rename", "Delete"]
+            [
+                "Open",
+                "Open in default app",
+                "Copy",
+                "Show in Explorer",
+                "Rename",
+                "Delete"
+            ]
         );
     }
 
