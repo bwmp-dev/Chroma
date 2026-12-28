@@ -148,7 +148,7 @@ impl Dialogs {
             Some(Dialog::Leave(loss)) => {
                 let (title, text, leave, stay) = match loss {
                     Loss::Marks => (
-                        "Discard your marks?",
+                        "Discard your changes?",
                         "They aren't saved yet.",
                         "Discard",
                         "Keep editing",
@@ -167,7 +167,7 @@ impl Dialogs {
                         "Stay",
                     ),
                     Loss::MarksAndUpload => (
-                        "Leave and discard your marks?",
+                        "Leave and discard your changes?",
                         "They aren't saved yet. The upload can't be cancelled, so the file may \
                          still be added to your twink.forsale uploads.",
                         "Leave",

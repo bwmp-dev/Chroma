@@ -204,7 +204,7 @@ impl ClipDetails {
         if self.clip.screenshot() {
             self.photo.editing = true;
             if let Some(editor) = &mut self.photo.editor {
-                editor.selection.tool = chroma_overlay::selection::Tool::Pen;
+                editor.set_tool(chroma_overlay::selection::Tool::Pen);
             }
         } else {
             self.editing = true;

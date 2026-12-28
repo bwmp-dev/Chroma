@@ -1,5 +1,5 @@
 use super::{
-    raster::Canvas,
+    raster::{ACCENT, Canvas, PANEL, dim},
     toolbar::{Button, Toolbar},
 };
 use crate::{
@@ -9,8 +9,6 @@ use crate::{
 use ab_glyph::FontRef;
 use image::{GrayImage, RgbaImage};
 
-const ACCENT: u32 = 0x66f2cb;
-const PANEL: u32 = 0x192021;
 const INK: u32 = 0xeef4f2;
 
 pub fn output(
@@ -30,9 +28,7 @@ pub fn output(
         clip: region,
         font,
     };
-    for mark in &selection.marks {
-        canvas.mark(mark, false);
-    }
+    canvas.marks(&selection.marks, None);
     let mut image = RgbaImage::new(region.width(), region.height());
     for (dst, src) in image.pixels_mut().zip(pixels) {
         let [b, g, r, _] = src.to_le_bytes();
@@ -43,8 +39,7 @@ pub fn output(
 
 pub fn background(pixels: &mut [u32], frame: &Frame, region: Option<Rect>) {
     for (dst, src) in pixels.iter_mut().zip(&frame.pixels) {
-        let dim = |shift: u32| ((((src >> shift) & 255) * 55 + 50) / 100) << shift;
-        *dst = dim(0) | dim(8) | dim(16);
+        *dst = dim(*src);
     }
     let Some(region) = region else {
         return;
@@ -68,12 +63,7 @@ pub fn paint(
     controls: (&GrayImage, Destination),
 ) {
     canvas.clip = region;
-    for mark in &selection.marks {
-        canvas.mark(mark, false);
-    }
-    if let Some(mark) = selection.draft() {
-        canvas.mark(mark, true);
-    }
+    canvas.marks(&selection.marks, selection.draft());
     canvas.clip = canvas.bounds;
     let t = scale.round().max(1.) as u32;
     let left = region.left.saturating_sub(t);
@@ -92,22 +82,7 @@ pub fn paint(
     canvas.outline(outline, t, ACCENT);
 
     if selection.tool == Tool::Move && bar.is_some() {
-        let radius = (4. * scale).round() as u32;
-        for x in [region.left, region.left + region.width() / 2, region.right] {
-            for y in [region.top, region.top + region.height() / 2, region.bottom] {
-                if x != region.left && x != region.right && y != region.top && y != region.bottom {
-                    continue;
-                }
-                let grip = Rect::at(
-                    x.saturating_sub(radius),
-                    y.saturating_sub(radius),
-                    radius * 2,
-                    radius * 2,
-                );
-                canvas.fill(grip, ACCENT);
-                canvas.outline(grip, t, PANEL);
-            }
-        }
+        canvas.grips(region, scale);
     }
     if selection.draft().is_none() && (selection.tool == Tool::Move || bar.is_none()) {
         let label = format!("{} × {}", region.width(), region.height());
@@ -347,8 +322,11 @@ mod tests {
         let region = Rect::at(10, 10, 80, 70);
         for tool in [
             Tool::Pen,
+            Tool::Line,
             Tool::Box,
+            Tool::Ellipse,
             Tool::Arrow,
+            Tool::Step,
             Tool::Text,
             Tool::Highlight,
             Tool::Redact,
@@ -371,7 +349,7 @@ mod tests {
                 clip: region,
                 font: &font,
             };
-            canvas.mark(&s.marks[0], false);
+            canvas.marks(&s.marks, None);
             let image = output(&frame, &s, region, &font);
             assert_eq!(image.dimensions(), (80, 70));
             assert!(

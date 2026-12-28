@@ -74,11 +74,16 @@ pub enum Tool {
     #[default]
     Move,
     Pen,
+    Line,
     Arrow,
     Box,
+    Ellipse,
     Highlight,
     Text,
+    Step,
     Redact,
+    /// Only for finished screenshots.
+    Crop,
 }
 
 pub const COLORS: [u32; 6] = [0xff4858, 0xffda38, 0x19d99e, 0x3889ff, 0xffffff, 0x101418];
@@ -259,6 +264,9 @@ impl Selection {
                 if end != mark.end && mark.tool == Tool::Pen {
                     mark.path.push(end);
                 }
+                if mark.tool == Tool::Step {
+                    mark.start = end;
+                }
                 mark.end = end;
             }
         }
@@ -271,8 +279,8 @@ impl Selection {
             }
             Some(Drag::Draw(mark)) => {
                 let visible = match mark.tool {
-                    Tool::Pen => true,
-                    Tool::Arrow => mark.start != mark.end,
+                    Tool::Pen | Tool::Step => true,
+                    Tool::Line | Tool::Arrow => mark.start != mark.end,
                     _ => Rect::between(mark.start, mark.end).is_some(),
                 };
                 if visible {
@@ -372,5 +380,19 @@ mod tests {
         assert_eq!(s.marks.len(), 1);
         s.undo();
         assert_eq!(s.region, Some(Rect::at(10, 5, 70, 55)));
+    }
+
+    #[test]
+    fn a_click_places_a_step_but_no_line_or_ellipse() {
+        let mut s = Selection::default();
+        drag(&mut s, (10, 5), (80, 60));
+        for tool in [Tool::Line, Tool::Ellipse, Tool::Step] {
+            s.tool = tool;
+            drag(&mut s, (20, 20), (20, 20));
+        }
+        assert_eq!(s.marks.len(), 1);
+        drag(&mut s, (30, 30), (200, 40));
+        let step = &s.marks[1];
+        assert_eq!((step.start, step.end), (step.end, Point { x: 80, y: 40 }));
     }
 }

@@ -14,15 +14,18 @@ pub enum Button {
 
 use Button::{Cancel, Color, Export, Undo};
 use Destination::{Copy, Save, Upload};
-use Tool::{Arrow, Box, Highlight, Move, Pen, Redact, Text};
+use Tool::{Arrow, Box, Ellipse, Highlight, Line, Move, Pen, Redact, Step, Text};
 
-const BUTTONS: [Button; 13] = [
+const BUTTONS: [Button; 16] = [
     Button::Tool(Move),
     Button::Tool(Pen),
+    Button::Tool(Line),
     Button::Tool(Arrow),
     Button::Tool(Box),
+    Button::Tool(Ellipse),
     Button::Tool(Highlight),
     Button::Tool(Text),
+    Button::Tool(Step),
     Button::Tool(Redact),
     Color,
     Undo,
@@ -37,11 +40,15 @@ impl Button {
         match self {
             Self::Tool(Move) => "Move or resize    V",
             Self::Tool(Pen) => "Pen    P",
+            Self::Tool(Line) => "Line    L",
             Self::Tool(Arrow) => "Arrow    A",
             Self::Tool(Box) => "Rectangle    R",
+            Self::Tool(Ellipse) => "Ellipse    E",
             Self::Tool(Highlight) => "Highlight    H",
             Self::Tool(Text) => "Text    T",
+            Self::Tool(Step) => "Numbered step    N",
             Self::Tool(Redact) => "Redact    B",
+            Self::Tool(Tool::Crop) => unreachable!("the selected area is the crop"),
             Color => "Next color",
             Undo => "Undo    Ctrl+Z",
             Export(Copy) => "Copy    Ctrl+C",
@@ -53,14 +60,15 @@ impl Button {
 
     // Order in the Lucide icon strip, excluding the live color swatch.
     pub fn icon(self) -> Option<usize> {
-        let index = BUTTONS.iter().position(|b| *b == self)?;
-        match index {
-            7 => None,
-            0..7 => Some(index),
-            _ => Some(index - 1),
-        }
+        BUTTONS
+            .iter()
+            .filter(|button| **button != Color)
+            .position(|button| *button == self)
     }
 }
+
+/// The buttons, the wider one, the gaps between groups and the padding.
+const WIDTH: u32 = 34 * BUTTONS.len() as u32 + 44 + 3 * 9 + 2 * 5;
 
 pub struct Toolbar {
     pub bounds: Rect,
@@ -78,10 +86,10 @@ impl Toolbar {
         flip: bool,
     ) -> Self {
         let scale = scale
-            .min(monitor.width() as f32 / 544.)
+            .min(monitor.width() as f32 / (WIDTH + 21) as f32)
             .min(monitor.height() as f32 / 64.);
         let px = |n: u32| (n as f32 * scale).round() as u32;
-        let width = px(523);
+        let width = px(WIDTH);
         let height = px(44);
         let gap = px(12);
         let center = region.left + region.width() / 2;
@@ -136,12 +144,17 @@ mod tests {
     use super::*;
     #[test]
     fn toolbar_stays_inside_the_active_monitor_and_hitboxes_match() {
-        for monitor in [Rect::at(640, 120, 640, 320), Rect::at(0, 0, 380, 440)] {
+        for (monitor, scale) in [
+            (Rect::at(640, 120, 640, 320), 1.5),
+            (Rect::at(0, 0, 380, 440), 1.5),
+            (Rect::at(0, 0, 1280, 720), 2.25),
+            (Rect::at(0, 0, 1080, 1920), 3.),
+        ] {
             for region in [
                 Rect::at(monitor.left + 1, monitor.bottom - 110, 60, 100),
                 monitor,
             ] {
-                let bar = Toolbar::new(region, monitor, 1.5, Copy, false);
+                let bar = Toolbar::new(region, monitor, scale, Copy, false);
                 assert_eq!(bar.bounds.intersection(monitor), Some(bar.bounds));
                 for (button, r) in &bar.buttons {
                     assert_eq!(r.intersection(bar.bounds), Some(*r));
@@ -153,10 +166,23 @@ mod tests {
                         Some(*button)
                     );
                 }
+                for pair in bar.buttons.windows(2) {
+                    // Rounding may leave them sharing a pixel.
+                    assert!(pair[0].1.right <= pair[1].1.left + 1);
+                }
                 if region != monitor {
                     assert!(bar.above);
                 }
             }
         }
+    }
+
+    #[test]
+    fn every_button_but_the_color_has_its_icon() {
+        let strip = image::load_from_memory(include_bytes!("../../assets/tools.png")).unwrap();
+        let icons: Vec<_> = BUTTONS.into_iter().filter_map(Button::icon).collect();
+        let tiles = (strip.width() / strip.height()) as usize;
+        assert_eq!(icons, (0..tiles).collect::<Vec<_>>());
+        assert_eq!(Color.icon(), None);
     }
 }
