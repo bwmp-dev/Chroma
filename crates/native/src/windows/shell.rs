@@ -900,6 +900,9 @@ impl Shell {
                     self.notices
                         .finish(Action::Clip(action), Some(path), result);
                 }
+                grid::Work::Session(session::Work::NotifyBatch(action, result)) => {
+                    self.notices.finish(Action::Clip(action), None, result);
+                }
                 grid::Work::Session(work) => {
                     if let session::Work::Rename(path, _) | session::Work::Delete(path) = &work {
                         self.update_details(details::Event::Release(path.clone()), context);
@@ -918,6 +921,13 @@ impl Shell {
                             image.map(EncodedImage::new),
                             loaded.duration,
                         ))
+                    });
+                }
+                grid::Work::ChooseFolder => {
+                    let owner = self.owner;
+                    context.spawn_background(move |_| {
+                        let folder = annotate::choose_folder("Move to folder", owner);
+                        Message::Library(grid::Event::Folder(folder))
                     });
                 }
                 grid::Work::Open(clip) => {
@@ -961,19 +971,32 @@ impl Shell {
                 ))
                 .into();
         }
-        let heading = Grid::new()
-            .columns([GridLength::STAR, GridLength::Auto])
-            .min_height(36.0)
-            .children((
-                title(self.page.title()),
-                StackPanel::new()
-                    .grid_column(1)
-                    .orientation(Orientation::Horizontal)
-                    .spacing(8.0)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .children(self.commands(context)),
-            ));
-        let mut header = vec![keyed("heading", heading)];
+        let row = |title: TextBlock, commands: View| {
+            Grid::new()
+                .columns([GridLength::STAR, GridLength::Auto])
+                .min_height(36.0)
+                .children((
+                    title.text_trimming(TextTrimming::CharacterEllipsis),
+                    Border::new()
+                        .grid_column(1)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .content(commands),
+                ))
+        };
+        let selection = match self.page {
+            Page::Library(_) => self.library.selection_bar(context.callback(card_message)),
+            Page::Settings => None,
+        };
+        let mut header = vec![if let Some((text, commands)) = selection {
+            let text = title(&text).automation_live_setting(AutomationLiveSetting::Polite);
+            keyed("selection", row(text, page_keys(context, commands)))
+        } else {
+            let commands = StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(8.0)
+                .children(self.commands(context));
+            keyed("heading", row(title(self.page.title()), commands.into()))
+        }];
         header.extend(self.info_bars(context));
         let header = StackPanel::new().spacing(16.0).keyed_children(header);
 

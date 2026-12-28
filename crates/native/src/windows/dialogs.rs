@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use library::batch::Removal;
 use library::session;
 use windows_reactor::*;
 
@@ -20,6 +21,7 @@ pub enum Dialog {
         path: PathBuf,
         title: String,
     },
+    DeleteSelected(Removal),
     /// Asks before leaving a page. `Shell` acts on the answer.
     Leave(Loss),
 }
@@ -47,6 +49,7 @@ pub enum Event {
     /// Rename to the entered name.
     Submit,
     Cancel,
+    IncludeFavorites(bool),
     /// Windows closed the dialog.
     Closed(ContentDialogResult),
 }
@@ -90,6 +93,15 @@ impl Dialogs {
                 self.open = false;
                 return Some(session::Event::Delete(path.clone()));
             }
+            (Event::IncludeFavorites(include), Dialog::DeleteSelected(removal)) => {
+                removal.include_favorites = include;
+            }
+            (Event::Closed(ContentDialogResult::Primary), Dialog::DeleteSelected(removal))
+                if removal.is_ready() =>
+            {
+                self.open = false;
+                return Some(session::Event::Batch(removal.batch(), removal.clips()));
+            }
             (Event::Cancel | Event::Closed(_), _) => self.open = false,
             _ => {}
         }
@@ -124,6 +136,13 @@ impl Dialogs {
             Some(Dialog::Delete { title, .. }) => dialog
                 .title(format!("Move \"{title}\" to the Recycle Bin?"))
                 .primary_button_text("Delete")
+                .close_button_text("Cancel")
+                .default_button(ContentDialogButton::Close),
+            Some(Dialog::DeleteSelected(removal)) => dialog
+                .title(format!("Move {} to the Recycle Bin?", removal.label()))
+                .content(removal_content(removal, context))
+                .primary_button_text("Delete")
+                .is_primary_button_enabled(removal.is_ready())
                 .close_button_text("Cancel")
                 .default_button(ContentDialogButton::Close),
             Some(Dialog::Leave(loss)) => {
@@ -172,6 +191,28 @@ impl Dialogs {
 
 fn message(event: Event) -> Message {
     Message::Library(grid::Event::Dialog(event))
+}
+
+fn removal_content(removal: &Removal, context: &ViewContext<Shell>) -> View {
+    let note = removal.note().map(|note| {
+        let note = TextBlock::new()
+            .text(note)
+            .text_wrapping(TextWrapping::Wrap);
+        keyed("note", note)
+    });
+    let choice = removal.favorites_label().map(|label| {
+        let choice = CheckBox::new()
+            .is_checked(removal.include_favorites)
+            .on_is_checked_changed(context.callback(|include: Option<bool>| {
+                message(Event::IncludeFavorites(include == Some(true)))
+            }))
+            .content(label);
+        keyed("favorites", choice)
+    });
+    StackPanel::new()
+        .spacing(8.0)
+        .keyed_children(note.into_iter().chain(choice))
+        .into()
 }
 
 /// The dialog's own buttons always close it, so these take their place and leave it open when
@@ -247,6 +288,12 @@ fn rename_content(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+    use std::time::SystemTime;
+
+    use library::batch::Batch;
+    use library::clips::Clip;
+
     use super::*;
 
     fn renaming() -> Dialogs {
@@ -336,6 +383,47 @@ mod tests {
                 .is_none()
         );
         assert!(!dialogs.is_open());
+    }
+
+    #[test]
+    fn favorites_are_deleted_only_when_included() {
+        let clip = |name: &str| Clip {
+            path: name.into(),
+            name: name.into(),
+            modified: SystemTime::UNIX_EPOCH,
+            size: 0,
+        };
+        let favorites = HashSet::from(["b.png".to_string()]);
+        let deleting = |names: &[&str]| {
+            let mut dialogs = Dialogs::default();
+            let clips = names.iter().map(|name| clip(name)).collect();
+            dialogs.show(Dialog::DeleteSelected(Removal::new(clips, &favorites)));
+            dialogs
+        };
+        let confirm = || Event::Closed(ContentDialogResult::Primary);
+        let deleted = |event| match event {
+            Some(session::Event::Batch(batch, clips)) => {
+                let names = clips.into_iter().map(|clip| clip.name);
+                Some((batch, names.collect::<Vec<_>>()))
+            }
+            _ => None,
+        };
+
+        let mut dialogs = deleting(&["a.png", "b.png"]);
+        let kept = Batch::Delete { favorites: false };
+        assert_eq!(
+            deleted(dialogs.handle(confirm())),
+            Some((kept, vec!["a.png".into()]))
+        );
+        let mut dialogs = deleting(&["a.png", "b.png"]);
+        assert!(dialogs.handle(Event::IncludeFavorites(true)).is_none());
+        let included = Batch::Delete { favorites: true };
+        assert_eq!(
+            deleted(dialogs.handle(confirm())),
+            Some((included, vec!["a.png".into(), "b.png".into()]))
+        );
+        let mut dialogs = deleting(&["b.png"]);
+        assert_eq!(deleted(dialogs.handle(confirm())), None);
     }
 
     #[test]

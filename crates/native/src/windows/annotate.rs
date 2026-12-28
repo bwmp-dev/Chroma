@@ -488,6 +488,15 @@ fn choose(clip: &Path, owner: Option<Owner>) -> Option<PathBuf> {
     dialog.save_file().map(as_png)
 }
 
+/// Asks for a folder.
+pub fn choose_folder(title: &str, owner: Option<Owner>) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new().set_title(title);
+    if let Some(owner) = &owner {
+        dialog = dialog.set_parent(owner);
+    }
+    dialog.pick_folder()
+}
+
 fn as_png(path: PathBuf) -> PathBuf {
     if path
         .extension()
