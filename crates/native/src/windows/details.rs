@@ -5,6 +5,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use chroma_overlay::annotate::Editor;
 use library::clips::{self, Clip};
 use library::editing::{MIN_TRIM, Sources, filmstrip_times, mix, saved_audio_names, set_edge};
 use library::session::ClipAction;
@@ -14,6 +15,7 @@ use media::player::{Player, PlayerEvent};
 use media::trim::{ClipInfo, probe};
 use windows_reactor::*;
 
+use super::annotate::{Change, Drawing, Output, Picture};
 use super::card::CardAction;
 use super::keys::{self, Command, Focus};
 use super::mixer::{Mix, Mixer};
@@ -39,6 +41,12 @@ pub enum Work {
     Probe(u32, PathBuf),
     Frame(u32, PathBuf, f64),
     Photo(u32, PathBuf),
+    /// Get a screenshot ready to draw on.
+    Editor(u32, PathBuf),
+    /// Send `Event::Redraw` after what was already sent.
+    Redraw,
+    /// Save, copy or upload a screenshot. The first number comes back in `Event::Finished`.
+    Output(u32, Output, PathBuf, Picture),
     /// Open the clip, or its mix, in a player, which starts paused, with these audio tracks.
     OpenPlayer(u32, PathBuf, Option<Mix>, Vec<u32>),
     Play,
@@ -72,6 +80,7 @@ pub enum Loaded {
     Frame(Result<Bgra, String>),
     /// The picture and the size of its file's image.
     Photo(Result<(Bgra, (u32, u32)), String>),
+    Editor(Result<Box<Editor>, String>),
     /// None if the picture couldn't be decoded.
     Strip(Option<EncodedImage>),
     Player(PlayerEvent),
@@ -83,7 +92,7 @@ pub enum Event {
     Seek(f64),
     /// Seek by this many seconds.
     Step(f64),
-    /// Start or stop choosing a part of the clip to save.
+    /// Start or stop choosing a part of the clip to save, or drawing on the screenshot.
     Edit(bool),
     Timeline(TimelineChange),
     /// The text now in the box of the start (or else the end) time.
@@ -93,6 +102,13 @@ pub enum Event {
     SaveCopy,
     /// Whether the copy was saved.
     Trimmed(u32, bool),
+    Mark(Change),
+    Redraw,
+    SaveAs,
+    /// Drop the marks, even while a copy with them is being saved.
+    Discard,
+    /// Whether a screenshot was saved, copied or uploaded.
+    Finished(u32, Output, bool),
     /// Change the level of an audio track to this many percent.
     Level(usize, u32),
     Mute(usize),
@@ -144,6 +160,10 @@ struct Open {
     /// The pictures of the trim strip loaded so far.
     strip: Vec<Option<EncodedImage>>,
     strip_loading: bool,
+    drawing: Option<Drawing>,
+    drawing_loading: bool,
+    /// Whether the screenshot is being saved or copied. Its marks don't change meanwhile.
+    busy: bool,
     mixer: Mixer,
     /// The names of the original audio tracks, if some are left out of the file.
     saved_audio: Option<Vec<String>>,
@@ -183,7 +203,19 @@ impl Details {
     }
 
     pub fn is_editing(&self) -> bool {
-        self.open.as_ref().is_some_and(|open| open.edit.is_some())
+        let open = self.open.as_ref();
+        open.is_some_and(|open| open.edit.is_some() || open.drawing.is_some())
+    }
+
+    /// Whether what is shared was started on the page with this number, which is still open.
+    pub fn is_sharing_from(&self, opened: u32) -> bool {
+        self.opened == opened && self.is_sharing()
+    }
+
+    /// Whether the screenshot has marks that are lost when it is closed.
+    pub fn has_unsaved_marks(&self) -> bool {
+        let drawing = self.open.as_ref().and_then(|open| open.drawing.as_ref());
+        drawing.is_some_and(Drawing::is_unsaved)
     }
 
     pub fn is_sharing(&self) -> bool {
@@ -212,6 +244,9 @@ impl Details {
             edit: None,
             strip: Vec::new(),
             strip_loading: false,
+            drawing: None,
+            drawing_loading: false,
+            busy: false,
             mixer: Mixer::default(),
             saved_audio: None,
             sharing: None,
@@ -251,6 +286,9 @@ impl Details {
             Event::Step(seconds) => open.seek(open.position + seconds, self.generation),
             Event::Edit(true) => open.start_editing(self.generation),
             Event::Edit(false) => {
+                if !open.busy {
+                    open.drawing = None;
+                }
                 open.edit.take_if(|edit| !edit.saving);
                 Vec::new()
             }
@@ -287,6 +325,13 @@ impl Details {
                 open.mixed(result, self.generation)
             }
             Event::Mix(_) | Event::Mixed(..) => Vec::new(),
+            Event::Copy if open.has_marks() => {
+                if !open.can_output() {
+                    return Vec::new();
+                }
+                open.busy = true;
+                vec![open.output(self.opened, Output::Copy)]
+            }
             Event::Copy if open.can_copy() => {
                 let path = open.clip.path.clone();
                 vec![match open.mixer.mix.clone() {
@@ -295,7 +340,15 @@ impl Details {
                 }]
             }
             Event::Copy => Vec::new(),
-            Event::Share(target) if open.can_share() => {
+            Event::Share(Target::Upload) if open.clip.screenshot() && open.can_share() => {
+                open.sharing = Some(Sharing {
+                    target: Target::Upload,
+                    progress: Progress::Uploading,
+                    stop: Stop::default(),
+                });
+                vec![open.output(self.opened, Output::Upload)]
+            }
+            Event::Share(target) if !open.clip.screenshot() && open.can_share() => {
                 vec![Work::Share(self.opened, open.share(target))]
             }
             Event::Share(_) => Vec::new(),
@@ -335,6 +388,42 @@ impl Details {
             }
             Event::Restored(..) => Vec::new(),
             Event::EnterTime => open.enter_time(self.generation),
+            Event::Mark(change) if !open.busy => {
+                let Some(drawing) = &mut open.drawing else {
+                    return Vec::new();
+                };
+                if matches!(change, Change::Press(..)) {
+                    _ = self.picture.request_focus();
+                }
+                let redraw = drawing.apply(change);
+                redraw.then_some(Work::Redraw).into_iter().collect()
+            }
+            Event::Mark(_) => Vec::new(),
+            Event::Redraw => {
+                if let Some(drawing) = &mut open.drawing {
+                    drawing.redraw();
+                }
+                Vec::new()
+            }
+            Event::SaveCopy if open.can_save_marks() => {
+                open.busy = true;
+                vec![open.output(self.opened, Output::Save)]
+            }
+            Event::SaveAs if open.can_output() => {
+                open.busy = true;
+                vec![open.output(self.opened, Output::SaveAs)]
+            }
+            Event::SaveAs => Vec::new(),
+            Event::Discard => {
+                open.drawing = None;
+                Vec::new()
+            }
+            Event::Finished(opened, output, done) => {
+                if opened == self.opened {
+                    open.finished(output, done);
+                }
+                Vec::new()
+            }
             Event::SaveCopy if open.can_save() => {
                 let path = open.clip.path.clone();
                 let edit = open.edit.as_mut().expect("something to save");
@@ -421,14 +510,18 @@ impl Details {
     /// The heading and the content below it. None if no clip is open.
     pub fn view(&self, favorite: bool, context: &mut ViewContext<Shell>) -> Option<(View, View)> {
         let open = self.open.as_ref();
-        let target = open.map(|open| (self.opened, open.has_player(), open.edit.is_some()));
+        let target = open.map(|open| {
+            let typing = open.drawing.as_ref().map(Drawing::is_typing);
+            let takes_focus = open.edit.is_some() || typing == Some(true);
+            (self.opened, open.has_player(), takes_focus, typing)
+        });
         let (play_button, picture) = (self.play_button.clone(), self.picture.clone());
         context.use_effect("details focus", target, move || {
             _ = match target? {
-                // The trim strip takes the focus itself.
-                (_, _, true) => return None,
-                (_, true, _) => play_button.request_focus(),
-                (_, false, _) => picture.request_focus(),
+                // The trim strip and the text box take the focus themselves.
+                (_, _, true, _) => return None,
+                (_, true, ..) => play_button.request_focus(),
+                (_, false, ..) => picture.request_focus(),
             };
             None
         });
@@ -557,11 +650,14 @@ impl Open {
     }
 
     fn can_copy(&self) -> bool {
-        self.mixer.is_ready() && !self.released
+        self.mixer.is_ready() && !self.released && !self.busy
     }
 
     fn can_share(&self) -> bool {
-        self.duration() > 0.0 && self.can_copy() && self.edit.is_none() && self.sharing.is_none()
+        (self.duration() > 0.0 || self.can_output())
+            && self.can_copy()
+            && self.edit.is_none()
+            && self.sharing.is_none()
     }
 
     fn share(&mut self, target: Target) -> Share {
@@ -581,7 +677,54 @@ impl Open {
         }
     }
 
+    fn has_marks(&self) -> bool {
+        self.drawing.as_ref().is_some_and(Drawing::has_marks)
+    }
+
+    /// Whether the screenshot can be saved, copied or uploaded, with its marks if it has any.
+    fn can_output(&self) -> bool {
+        let dragging = self.drawing.as_ref().is_some_and(Drawing::is_dragging);
+        self.clip.screenshot() && self.can_copy() && self.image.is_some() && !dragging
+    }
+
+    fn can_save_marks(&self) -> bool {
+        self.has_marks() && self.can_output()
+    }
+
+    fn output(&mut self, opened: u32, output: Output) -> Work {
+        let path = self.clip.path.clone();
+        let picture = match &mut self.drawing {
+            Some(drawing) if drawing.has_marks() => drawing.picture(),
+            _ => Picture::File(path.clone()),
+        };
+        Work::Output(opened, output, path, picture)
+    }
+
+    fn finished(&mut self, output: Output, done: bool) {
+        if output == Output::Upload {
+            self.sharing = None;
+            return;
+        }
+        self.busy = false;
+        match output {
+            Output::Save if done => self.drawing = None,
+            Output::SaveAs if done => {
+                if let Some(drawing) = &mut self.drawing {
+                    drawing.set_saved();
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn start_editing(&mut self, id: u32) -> Vec<Work> {
+        if self.clip.screenshot() {
+            if !self.can_draw() {
+                return Vec::new();
+            }
+            self.drawing_loading = true;
+            return vec![Work::Editor(id, self.clip.path.clone())];
+        }
         if self.info.is_none() || self.edit.is_some() {
             return Vec::new();
         }
@@ -615,6 +758,10 @@ impl Open {
             Some((start, Some(seconds))) => self.move_edge(start, seconds, id),
             _ => Vec::new(),
         }
+    }
+
+    fn can_draw(&self) -> bool {
+        self.can_output() && self.drawing.is_none() && !self.drawing_loading
     }
 
     fn sources(&self) -> Option<Sources> {
@@ -652,6 +799,7 @@ impl Open {
         self.playing = false;
         self.released = true;
         self.strip_loading = false;
+        self.drawing_loading = false;
         self.mixer.waiting = None;
         self.close_player()
     }
@@ -701,6 +849,14 @@ impl Open {
             }
             Loaded::Photo(Err(e)) => {
                 self.problem = Some(format!("Couldn't open this screenshot: {e}"));
+                Vec::new()
+            }
+            Loaded::Editor(result) => {
+                self.drawing_loading = false;
+                match result {
+                    Ok(editor) => self.drawing = Some(Drawing::new(*editor)),
+                    Err(e) => self.problem = Some(format!("Couldn't open this screenshot: {e}")),
+                }
                 Vec::new()
             }
             Loaded::Strip(picture) => {
@@ -854,12 +1010,18 @@ impl Open {
                 .is_enabled(self.can_copy())
                 .on_click(context.callback(|()| Message::Details(Event::Copy))),
         ];
-        if self.has_player() {
+        let screenshot = self.clip.screenshot();
+        if self.has_player() || screenshot {
+            let can_edit = if screenshot {
+                self.can_draw()
+            } else {
+                self.info.is_some() && self.edit.is_none()
+            };
             primary.push(
                 AppBarButton::new()
                     .label("Edit")
                     .icon(Symbol::Edit)
-                    .is_enabled(self.info.is_some() && self.edit.is_none())
+                    .is_enabled(can_edit)
                     .on_click(context.callback(|()| Message::Details(Event::Edit(true)))),
             );
         }
@@ -873,6 +1035,15 @@ impl Open {
             ),
             button("Delete", Symbol::Delete, CardAction::Delete),
         ];
+        if screenshot {
+            secondary.push(
+                AppBarButton::new()
+                    .label("Save as…")
+                    .icon(Symbol::Save)
+                    .is_enabled(self.can_output())
+                    .on_click(context.callback(|()| Message::Details(Event::SaveAs))),
+            );
+        }
         secondary.extend(self.missing_tracks().into_iter().map(|game| {
             let track = if game { "game" } else { "microphone" };
             AppBarButton::new()
@@ -885,9 +1056,8 @@ impl Open {
         let bar = CommandBar::new()
             .primary_commands(views(primary).collect::<Vec<_>>())
             .secondary_commands(views(secondary).collect::<Vec<_>>());
-        let share = self
-            .has_player()
-            .then(|| keyed("share", self.share_button(context)));
+        let share =
+            (self.has_player() || screenshot).then(|| keyed("share", self.share_button(context)));
         let commands = StackPanel::new()
             .vertical_alignment(VerticalAlignment::Top)
             .orientation(Orientation::Horizontal)
@@ -914,7 +1084,15 @@ impl Open {
     }
 
     fn share_button(&self, context: &ViewContext<Shell>) -> View {
-        let items = Target::ALL.map(|target| MenuItem::item(target.label(), target.label()));
+        let targets = if self.clip.screenshot() {
+            &Target::SCREENSHOT[..]
+        } else {
+            &Target::ALL
+        };
+        let items = targets
+            .iter()
+            .map(|target| MenuItem::item(target.label(), target.label()))
+            .collect::<Vec<_>>();
         let menu = Menu::new(
             items,
             context.callback(|key: Key| {
@@ -944,8 +1122,10 @@ impl Open {
             "Video"
         };
         let name = format!("{kind} {}", self.clip.display_title());
+        let drawn = self.drawing.as_ref().map(|drawing| &drawing.image);
+        let image = drawn.or(self.image.as_ref()).cloned();
         let surface = View::component::<Surface>(SurfaceInput {
-            image: self.image.clone().filter(|_| self.problem.is_none()),
+            image: image.filter(|_| self.problem.is_none()),
             name: name.clone(),
         });
         let mut layers = vec![keyed("picture", surface)];
@@ -961,12 +1141,19 @@ impl Open {
             layers.push(keyed("problem", text));
         } else if self.image.is_none() {
             layers.push(keyed("loading", ProgressRing::new()));
+        } else if let Some(drawing) = &self.drawing {
+            layers.push(keyed("canvas", drawing.canvas(!self.busy, context)));
         }
+        let focus = match self.drawing.as_ref().map(Drawing::is_typing) {
+            None => Focus::Player,
+            Some(false) => Focus::Drawing,
+            Some(true) => Focus::Text,
+        };
         // Without a player the picture takes the keyboard focus, so the page's keys still work.
         let mut focusable = Border::new()
             .element_ref(picture)
             .is_tab_stop(!self.has_player())
-            .on_preview_key_down(on_key(Focus::Player, context))
+            .on_preview_key_down(on_key(focus, context))
             .content(Grid::new().keyed_children(layers));
         if !self.has_player() {
             focusable = focusable.automation_name(name);
@@ -977,6 +1164,9 @@ impl Open {
         }
         if let Some(edit) = &self.edit {
             parts.push(keyed("trim", self.trim(edit, context)));
+        }
+        if let Some(drawing) = &self.drawing {
+            parts.push(keyed("draw", self.draw(drawing, context)));
         }
         if let Some(sharing) = &self.sharing {
             parts.push(keyed("sharing", sharing.view(context)));
@@ -1136,17 +1326,48 @@ impl Open {
                     .on_click(context.callback(|()| Message::Details(Event::SaveCopy)))
                     .tooltip("The copy may start slightly before the chosen time"),
             ));
-        Border::new()
-            .grid_row(2)
-            .on_preview_key_down(on_key(Focus::Trim, context))
-            .content(
-                Grid::new()
-                    .columns([GridLength::STAR, GridLength::Auto])
-                    .column_spacing(12.0)
-                    .children((times, buttons)),
-            )
-            .into()
+        edit_row(Focus::Trim, times, buttons, context)
     }
+
+    /// The tools to draw on the screenshot, and the buttons to save the result.
+    fn draw(&self, drawing: &Drawing, context: &ViewContext<Shell>) -> View {
+        let buttons = StackPanel::new()
+            .grid_column(1)
+            .orientation(Orientation::Horizontal)
+            .spacing(8.0)
+            .children((
+                Button::new()
+                    .content("Cancel")
+                    .is_enabled(!self.busy)
+                    .on_click(context.callback(|()| Message::Details(Event::Edit(false)))),
+                Button::new()
+                    .style(ButtonStyle::Accent)
+                    .content("Save copy")
+                    .is_enabled(self.can_save_marks())
+                    .on_click(context.callback(|()| Message::Details(Event::SaveCopy)))
+                    .tooltip("Save next to the screenshot (Ctrl+S)"),
+            ));
+        let tools = drawing.toolbar(!self.busy, context);
+        edit_row(Focus::Drawing, tools, buttons, context)
+    }
+}
+
+fn edit_row(
+    focus: Focus,
+    left: impl Into<View>,
+    buttons: StackPanel,
+    context: &ViewContext<Shell>,
+) -> View {
+    Border::new()
+        .grid_row(2)
+        .on_preview_key_down(on_key(focus, context))
+        .content(
+            Grid::new()
+                .columns([GridLength::STAR, GridLength::Auto])
+                .column_spacing(12.0)
+                .children((left.into(), buttons)),
+        )
+        .into()
 }
 
 impl Sharing {
@@ -1265,6 +1486,12 @@ pub fn restore(path: &Path, keep: Option<&[&str]>) -> Result<u64, String> {
     media::trim::set_audio(path, &protocol::muted_audio_path(path), keep)
         .and_then(|()| Ok(fs::metadata(path)?.len()))
         .map_err(|e| format!("Couldn't change the clip's audio: {e:#}"))
+}
+
+pub fn load_editor(path: &Path) -> Loaded {
+    let image = thumbnail::decode_photo(path);
+    let editor = image.map(|image| Box::new(Editor::new(image)));
+    Loaded::Editor(editor.map_err(text))
 }
 
 pub fn decode_photo(path: &Path) -> Loaded {
@@ -2017,6 +2244,105 @@ mod tests {
         assert_eq!(details.handle(Event::Restore(false)), []);
         details.handle(Event::StopSharing);
         assert_eq!(details.handle(Event::Restore(false)).len(), 1);
+    }
+
+    /// The page of `a.png`, being drawn on.
+    fn drawing() -> Details {
+        let mut details = Details::default();
+        details.open(clip("a.png"));
+        loaded(&mut details, Loaded::Photo(Ok((picture(), (100, 80)))));
+        let work = details.handle(Event::Edit(true));
+        let id = details.generation;
+        assert_eq!(work, [Work::Editor(id, "a.png".into())]);
+        assert_eq!(details.handle(Event::Edit(true)), []);
+        let editor = Editor::new(image::RgbaImage::new(100, 80));
+        loaded(&mut details, Loaded::Editor(Ok(Box::new(editor))));
+        assert!(details.is_editing());
+        details
+    }
+
+    fn draw_mark(details: &mut Details) {
+        let at = |x, y| chroma_overlay::selection::Point { x, y };
+        let press = Change::Press(at(10, 10), 1.0);
+        assert_eq!(details.handle(Event::Mark(press)), [Work::Redraw]);
+        details.handle(Event::Mark(Change::Drag(at(40, 40))));
+        details.handle(Event::Mark(Change::Release));
+        details.handle(Event::Redraw);
+    }
+
+    fn output(work: Vec<Work>) -> (Output, bool) {
+        let [Work::Output(_, output, path, picture)] = &work[..] else {
+            panic!("{work:?}");
+        };
+        assert_eq!(path, Path::new("a.png"));
+        (*output, matches!(picture, Picture::Marked(_)))
+    }
+
+    #[test]
+    fn a_marked_copy_is_saved_once_and_ends_drawing() {
+        let mut details = drawing();
+        assert_eq!(details.handle(Event::SaveCopy), []);
+        draw_mark(&mut details);
+        let work = details.handle(Event::SaveCopy);
+        assert_eq!(output(work), (Output::Save, true));
+        assert_eq!(details.handle(Event::SaveCopy), []);
+        assert_eq!(details.handle(Event::Mark(Change::Undo)), []);
+        details.handle(Event::Edit(false));
+        assert!(details.has_unsaved_marks());
+
+        let finished = |done| Event::Finished(details.opened, Output::Save, done);
+        let (failed, saved) = (finished(false), finished(true));
+        details.handle(failed);
+        assert!(details.has_unsaved_marks());
+        details.handle(Event::SaveCopy);
+        details.handle(saved);
+        assert!(!details.is_editing());
+    }
+
+    #[test]
+    fn copying_and_sharing_a_screenshot_use_its_marks() {
+        let mut details = drawing();
+        assert_eq!(details.handle(Event::Copy), [Work::Copy("a.png".into())]);
+        let work = details.handle(Event::Share(Target::Upload));
+        assert_eq!(output(work), (Output::Upload, false));
+        assert!(details.is_sharing() && details.is_uploading());
+        details.handle(Event::Finished(details.opened, Output::Upload, true));
+        assert!(!details.is_sharing());
+        assert_eq!(details.handle(Event::Share(Target::Discord(10))), []);
+
+        draw_mark(&mut details);
+        let work = details.handle(Event::Copy);
+        assert_eq!(output(work), (Output::Copy, true));
+        details.handle(Event::Finished(details.opened, Output::Copy, true));
+        assert!(details.has_unsaved_marks());
+        let work = details.handle(Event::Share(Target::Upload));
+        assert_eq!(output(work), (Output::Upload, true));
+        let work = details.handle(Event::SaveAs);
+        assert_eq!(output(work), (Output::SaveAs, true));
+        details.handle(Event::Finished(details.opened, Output::SaveAs, true));
+        assert!(details.is_editing() && !details.has_unsaved_marks());
+    }
+
+    #[test]
+    fn a_screenshot_is_saved_elsewhere_without_drawing_on_it() {
+        let mut details = Details::default();
+        details.open(clip("a.png"));
+        assert_eq!(details.handle(Event::SaveAs), []);
+        loaded(&mut details, Loaded::Photo(Ok((picture(), (100, 80)))));
+        let work = details.handle(Event::SaveAs);
+        assert_eq!(output(work), (Output::SaveAs, false));
+    }
+
+    #[test]
+    fn marks_survive_a_rename() {
+        let mut details = drawing();
+        draw_mark(&mut details);
+        details.handle(Event::Release("a.png".into()));
+        assert_eq!(details.handle(Event::SaveCopy), []);
+        details.handle(Event::Renamed("a.png".into(), "b.png".into()));
+        assert!(details.has_unsaved_marks());
+        let work = details.handle(Event::SaveCopy);
+        assert!(matches!(&work[..], [Work::Output(_, _, path, _)] if path == Path::new("b.png")));
     }
 
     #[test]

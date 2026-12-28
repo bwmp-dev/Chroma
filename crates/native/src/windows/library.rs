@@ -365,7 +365,11 @@ impl Library {
             | Command::Settings
             | Command::Back
             | Command::Cancel
-            | Command::PlayPause => return,
+            | Command::PlayPause
+            | Command::Tool(_)
+            | Command::Undo
+            | Command::Redo
+            | Command::Save => return,
         };
         if let Some(path) = current {
             self.act(action(path), work);

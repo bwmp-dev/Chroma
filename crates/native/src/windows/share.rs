@@ -20,6 +20,7 @@ pub enum Target {
 
 impl Target {
     pub const ALL: [Self; 3] = [Self::Discord(10), Self::Discord(50), Self::Upload];
+    pub const SCREENSHOT: [Self; 1] = [Self::Upload];
 
     pub fn label(self) -> String {
         match self {
@@ -71,6 +72,23 @@ pub enum Progress {
     Uploading,
 }
 
+/// Returns what to tell the user about something uploaded.
+pub fn copy_link(kind: &str, link: &str) -> String {
+    match platform::copy_text(link) {
+        Ok(()) => format!("Uploaded the {kind} and copied its link."),
+        Err(_) => format!("Uploaded the {kind}, but couldn't copy its link: {link}"),
+    }
+}
+
+/// Why sharing failed, without pointing to settings that this app doesn't have.
+pub fn reason(e: &anyhow::Error) -> String {
+    match e.to_string().as_str() {
+        NOT_CONNECTED => "No twink.forsale account is connected on this computer.".into(),
+        KEY_REJECTED => "twink.forsale didn't accept the connected account's key.".into(),
+        _ => format!("{e:#}"),
+    }
+}
+
 /// Where clips are uploaded to.
 trait Host {
     /// The largest file it takes, in bytes.
@@ -108,16 +126,9 @@ impl Share {
             }),
             Target::Upload => Account::current()
                 .and_then(|account| self.upload(&account, progress))
-                .map(|link| match platform::copy_text(&link) {
-                    Ok(()) => "Uploaded the clip and copied its link.".into(),
-                    Err(_) => format!("Uploaded the clip, but couldn't copy its link: {link}"),
-                }),
+                .map(|link| copy_link("clip", &link)),
         };
-        shared.map_err(|e| match e.to_string().as_str() {
-            NOT_CONNECTED => "No twink.forsale account is connected on this computer.".into(),
-            KEY_REJECTED => "twink.forsale didn't accept the connected account's key.".into(),
-            _ => format!("{e:#}"),
-        })
+        shared.map_err(|e| reason(&e))
     }
 
     fn source(&self) -> PathBuf {

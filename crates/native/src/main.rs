@@ -6,6 +6,7 @@ use std::process::ExitCode;
 mod gnome;
 #[cfg(windows)]
 mod windows {
+    mod annotate;
     mod card;
     mod closing;
     mod details;

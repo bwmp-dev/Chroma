@@ -20,10 +20,17 @@ pub enum Dialog {
         path: PathBuf,
         title: String,
     },
-    /// Asks before leaving a clip that is being shared. `Shell` acts on the answer.
-    StopSharing {
-        uploading: bool,
-    },
+    /// Asks before leaving a page. `Shell` acts on the answer.
+    Leave(Loss),
+}
+
+/// What leaving a clip's page stops or discards.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Loss {
+    Marks,
+    Export,
+    Upload,
+    MarksAndUpload,
 }
 
 #[derive(Default)]
@@ -119,22 +126,34 @@ impl Dialogs {
                 .primary_button_text("Delete")
                 .close_button_text("Cancel")
                 .default_button(ContentDialogButton::Close),
-            Some(Dialog::StopSharing { uploading }) => {
-                let (title, text, leave, stay) = if *uploading {
-                    (
-                        "Leave while the clip is uploading?",
-                        "The upload can't be cancelled, so the clip may still be added to your \
-                         twink.forsale uploads.",
-                        "Leave",
-                        "Stay",
-                    )
-                } else {
-                    (
+            Some(Dialog::Leave(loss)) => {
+                let (title, text, leave, stay) = match loss {
+                    Loss::Marks => (
+                        "Discard your marks?",
+                        "They aren't saved yet.",
+                        "Discard",
+                        "Keep editing",
+                    ),
+                    Loss::Export => (
                         "Stop sharing this clip?",
                         "The copy to share isn't finished yet.",
                         "Stop and leave",
                         "Keep sharing",
-                    )
+                    ),
+                    Loss::Upload => (
+                        "Leave during the upload?",
+                        "The upload can't be cancelled, so the file may still be added to your \
+                         twink.forsale uploads.",
+                        "Leave",
+                        "Stay",
+                    ),
+                    Loss::MarksAndUpload => (
+                        "Leave and discard your marks?",
+                        "They aren't saved yet. The upload can't be cancelled, so the file may \
+                         still be added to your twink.forsale uploads.",
+                        "Leave",
+                        "Stay",
+                    ),
                 };
                 dialog
                     .title(title)

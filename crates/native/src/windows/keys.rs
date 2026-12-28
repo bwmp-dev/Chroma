@@ -1,3 +1,5 @@
+use chroma_overlay::annotate::TOOLS;
+use chroma_overlay::selection::Tool;
 use library::browse::Direction;
 use windows_reactor::*;
 
@@ -21,6 +23,11 @@ pub enum Command {
     /// Stop editing a clip, or else do the same as `Back`.
     Cancel,
     PlayPause,
+    Tool(Tool),
+    Undo,
+    Redo,
+    /// Save a copy of the screenshot with its marks.
+    Save,
 }
 
 impl Command {
@@ -47,13 +54,43 @@ pub enum Focus {
     Strip,
     /// The boxes and buttons for trimming.
     Trim,
+    /// The screenshot being drawn on, and the tools to do so.
+    Drawing,
+    /// The text box on the screenshot.
+    Text,
     /// Anywhere else, such as while typing in the search box.
     Elsewhere,
+}
+
+fn drawing_command(key: VirtualKey, modifiers: InputModifiers) -> Option<Command> {
+    let mut control_shift = CONTROL;
+    control_shift |= InputModifiers::SHIFT;
+    if modifiers == NONE {
+        return TOOLS
+            .into_iter()
+            .find(|(_, _, name)| name.to_uppercase().bytes().map(u32::from).eq([key.0]))
+            .map(|(tool, ..)| Command::Tool(tool));
+    }
+    match key {
+        VirtualKey::Z if modifiers == CONTROL => Some(Command::Undo),
+        VirtualKey::Z if modifiers == control_shift => Some(Command::Redo),
+        VirtualKey::Y if modifiers == CONTROL => Some(Command::Redo),
+        VirtualKey::S if modifiers == CONTROL => Some(Command::Save),
+        _ => None,
+    }
 }
 
 fn command(key: VirtualKey, modifiers: InputModifiers, focus: Focus) -> Option<Command> {
     if focus == Focus::Dialog {
         return None;
+    }
+    let drawing = match drawing_command(key, modifiers) {
+        Some(Command::Save) => matches!(focus, Focus::Drawing | Focus::Text),
+        Some(_) => focus == Focus::Drawing,
+        None => false,
+    };
+    if drawing {
+        return drawing_command(key, modifiers);
     }
     let command = match (modifiers, key) {
         (CONTROL, VirtualKey::F) => return Some(Command::Search),
@@ -79,7 +116,8 @@ fn command(key: VirtualKey, modifiers: InputModifiers, focus: Focus) -> Option<C
         Focus::Player => !matches!(command, Command::Move(Direction::Up | Direction::Down)),
         Focus::Strip => !matches!(command, Command::Move(_)),
         Focus::Trim => command == Command::Cancel,
-        Focus::Dialog | Focus::Elsewhere => false,
+        Focus::Drawing => file || command == Command::Cancel,
+        Focus::Dialog | Focus::Text | Focus::Elsewhere => false,
     };
     runs.then_some(command)
 }
@@ -184,6 +222,30 @@ mod tests {
         ] {
             assert_eq!(command(key, NONE, Focus::Strip), on_strip);
             assert_eq!(command(key, NONE, Focus::Trim), on_trim);
+        }
+    }
+
+    #[test]
+    fn drawing_keys_are_left_to_the_text_box() {
+        let mut control_shift = CONTROL;
+        control_shift |= InputModifiers::SHIFT;
+        for (key, modifiers, expected) in [
+            (VirtualKey::P, NONE, Command::Tool(Tool::Pen)),
+            (VirtualKey::B, NONE, Command::Tool(Tool::Redact)),
+            (VirtualKey::Z, CONTROL, Command::Undo),
+            (VirtualKey::Z, control_shift, Command::Redo),
+            (VirtualKey::Y, CONTROL, Command::Redo),
+            (VirtualKey::C, CONTROL, Command::Copy),
+            (VirtualKey::ESCAPE, NONE, Command::Cancel),
+        ] {
+            assert_eq!(command(key, modifiers, Focus::Drawing), Some(expected));
+            assert_eq!(command(key, modifiers, Focus::Text), None);
+        }
+        assert_eq!(command(VirtualKey::P, NONE, Focus::Card), None);
+        assert_eq!(command(VirtualKey::SPACE, NONE, Focus::Drawing), None);
+        for focus in [Focus::Drawing, Focus::Text] {
+            let save = command(VirtualKey::S, CONTROL, focus);
+            assert_eq!(save, Some(Command::Save));
         }
     }
 

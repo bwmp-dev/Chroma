@@ -57,7 +57,6 @@ pub fn fit(image: (u32, u32), area: (f64, f64)) -> Option<Placement> {
 
 impl Placement {
     /// The image pixel under a point of the area, or nothing outside the image.
-    #[cfg_attr(not(test), expect(dead_code, reason = "annotations will use it"))]
     pub fn to_image(self, x: f64, y: f64) -> Option<(u32, u32)> {
         let (x, y) = ((x - self.x) / self.width, (y - self.y) / self.height);
         let inside = 0.0..=1.0;
@@ -65,6 +64,29 @@ impl Placement {
             let pixel = |at: f64, size: u32| ((at * f64::from(size)) as u32).min(size - 1);
             (pixel(x, self.image.0), pixel(y, self.image.1))
         })
+    }
+
+    /// The point of the image closest to a point of the area. The right and bottom edges are one
+    /// past the last pixel.
+    pub fn nearest(self, x: f64, y: f64) -> (u32, u32) {
+        let pixel = |at: f64, size: u32| (at.clamp(0.0, 1.0) * f64::from(size)) as u32;
+        (
+            pixel((x - self.x) / self.width, self.image.0),
+            pixel((y - self.y) / self.height, self.image.1),
+        )
+    }
+
+    /// Where a point of the image is in the area.
+    pub fn to_area(self, x: u32, y: u32) -> (f64, f64) {
+        (
+            self.x + f64::from(x) / self.pixels(),
+            self.y + f64::from(y) / self.pixels(),
+        )
+    }
+
+    /// How many image pixels one unit of the area covers.
+    pub fn pixels(self) -> f64 {
+        f64::from(self.image.0) / self.width
     }
 }
 

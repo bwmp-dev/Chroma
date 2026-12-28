@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::num::NonZeroIsize;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::thread;
@@ -13,15 +14,16 @@ use media::player::{Player, PlayerEvent};
 use protocol::Mode;
 use windows_reactor::*;
 
+use super::annotate::{self, Change, Done, Output, Owner};
 use super::card::CardAction;
 use super::closing;
 use super::details::{self, Details, Loaded};
-use super::dialogs::{self, Dialog};
+use super::dialogs::{self, Dialog, Loss};
 use super::keys::{self, Command, Focus};
 use super::library::{self as grid, Library};
 use super::mixer::{self, Mix};
 use super::settings::{self, Settings, Work};
-use super::share::{Share, Target};
+use super::share::{self, Share, Target};
 
 const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -77,8 +79,10 @@ pub enum Action {
     StartRecorder,
     SaveClip,
     Screenshot,
-    /// Saving a part of a clip. The notice is about the new clip, if it was saved.
-    Trim,
+    /// Saving a part of a clip or a screenshot with marks. The notice is about the new file, if it
+    /// was saved.
+    SaveCopy,
+    SaveAs,
     /// Changing the audio of the open clip.
     Audio,
     Share,
@@ -188,8 +192,10 @@ pub struct Shell {
     player: Option<(Player, Option<Mix>)>,
     /// Started again by each change of an audio level.
     mix_timer: Option<ComponentTimer>,
-    /// What the user has to confirm first, because it stops sharing the clip.
+    /// What the user has to confirm first, because it stops sharing or discards marks.
     leaving: Option<Box<Message>>,
+    /// The window that file dialogs belong to.
+    owner: Option<Owner>,
     /// Whether to ask before the window closes.
     ask: Rc<Cell<bool>>,
     settings: Settings,
@@ -206,6 +212,7 @@ pub struct Shell {
 
 pub enum Message {
     Opened,
+    Window(Option<Owner>),
     IconSet(Result<(), String>),
     Navigate(Option<Page>),
     Search(String),
@@ -220,7 +227,7 @@ pub enum Message {
     SaveClip,
     ClipSaved(Result<Option<String>, String>),
     Capture(Capture),
-    Finished(Action, Result<(), String>),
+    ActionDone(Action, Result<(), String>),
     DismissNotice(Action),
     Key(Command),
     Library(grid::Event),
@@ -232,7 +239,9 @@ pub enum Message {
     Shared(u32, Share, Result<String, String>),
     /// The page and the clip whose audio was changed, and its new size.
     Restored(u32, PathBuf, Result<u64, String>),
-    /// The user closed the window while a clip was being shared.
+    /// What was done with a screenshot, or None if the user canceled.
+    Finished(u32, Output, PathBuf, Result<Option<Done>, String>),
+    /// The user closed the window while something would be lost.
     CloseRequested,
     Settings(settings::Event),
 }
@@ -249,6 +258,13 @@ impl Message {
             | Self::CloseRequested => true,
             _ => false,
         }
+    }
+
+    /// Whether the user has to confirm it first.
+    fn asks(&self, editing: bool, sharing: bool, unsaved: bool) -> bool {
+        let leaves = self.leaves(editing);
+        let cancels = editing && matches!(self, Self::Key(Command::Cancel));
+        leaves && (sharing || unsaved) || cancels && unsaved
     }
 }
 
@@ -273,6 +289,7 @@ impl Component for Shell {
             player: None,
             mix_timer: None,
             leaving: None,
+            owner: None,
             ask: Rc::default(),
             settings: Settings::default(),
             narrow: false,
@@ -290,13 +307,20 @@ impl Component for Shell {
     }
 
     fn update(&mut self, message: Message, context: &ComponentContext<Self>) {
-        if self.details.is_sharing() && message.leaves(self.details.is_editing()) {
+        let editing = self.details.is_editing();
+        let unsaved = self.details.has_unsaved_marks();
+        if message.asks(editing, self.details.is_sharing(), unsaved) {
+            let message = if editing && matches!(message, Message::Key(Command::Cancel)) {
+                Message::Details(details::Event::Edit(false))
+            } else {
+                message
+            };
             if let Message::Search(text) = &message {
                 self.search.clone_from(text);
                 self.show_library(context);
             }
             self.leaving = Some(Box::new(message));
-            self.follow_sharing();
+            self.follow_leaving();
             return;
         }
         match message {
@@ -306,11 +330,16 @@ impl Component for Shell {
                     closing::intercept(window.as_raw(), ask, move || {
                         _ = sender.send(Message::CloseRequested);
                     });
+                    let raw = window.as_raw() as isize;
+                    Message::Window(NonZeroIsize::new(raw).map(Owner))
+                });
+                _ = context.run_window(|window| {
                     Message::IconSet(
                         platform::set_window_icon(window.as_raw()).map_err(|e| e.to_string()),
                     )
                 });
             }
+            Message::Window(owner) => self.owner = owner,
             Message::IconSet(Ok(())) => {}
             Message::IconSet(Err(e)) => eprintln!("Couldn't set the window icon: {e}"),
             Message::Navigate(Some(page)) => self.navigate(page, context),
@@ -349,7 +378,7 @@ impl Component for Shell {
             Message::StartRecorder => {
                 self.recorder.starting();
                 context.spawn_background(|_| {
-                    Message::Finished(Action::StartRecorder, recorder::start())
+                    Message::ActionDone(Action::StartRecorder, recorder::start())
                 });
             }
             Message::SaveClip if !self.saving_clip => {
@@ -368,10 +397,10 @@ impl Component for Shell {
             Message::Capture(capture) => {
                 context.spawn_background(move |_| {
                     thread::sleep(recorder::MENU_CLOSE_DELAY);
-                    Message::Finished(Action::Screenshot, recorder::take_screenshot(capture))
+                    Message::ActionDone(Action::Screenshot, recorder::take_screenshot(capture))
                 });
             }
-            Message::Finished(action, result) => {
+            Message::ActionDone(action, result) => {
                 self.notices.finish(action, None, result.map(|()| None));
             }
             Message::DismissNotice(action) => _ = self.notices.0.remove(&action),
@@ -388,6 +417,12 @@ impl Component for Shell {
             }
             Message::Key(Command::PlayPause) => {
                 self.update_details(details::Event::TogglePlay, context);
+            }
+            Message::Key(Command::Tool(tool)) => self.mark(Change::Tool(tool), context),
+            Message::Key(Command::Undo) => self.mark(Change::Undo, context),
+            Message::Key(Command::Redo) => self.mark(Change::Redo, context),
+            Message::Key(Command::Save) => {
+                self.update_details(details::Event::SaveCopy, context);
             }
             Message::Key(Command::Move(direction)) => {
                 let step = match direction {
@@ -411,7 +446,10 @@ impl Component for Shell {
                 };
                 self.update_library(event, context);
                 if let Some((message, ContentDialogResult::Primary)) = answer {
-                    self.update_details(details::Event::StopSharing, context);
+                    if message.leaves(false) {
+                        self.update_details(details::Event::StopSharing, context);
+                    }
+                    self.update_details(details::Event::Discard, context);
                     self.update(*message, context);
                 }
             }
@@ -425,7 +463,7 @@ impl Component for Shell {
                     }
                     Err(e) => (clip, Err(format!("Couldn't save the copy: {e}"))),
                 };
-                self.notices.finish(Action::Trim, Some(clip), result);
+                self.notices.finish(Action::SaveCopy, Some(clip), result);
                 self.update_details(details::Event::Trimmed(opened, saved), context);
                 if saved {
                     self.update_library(grid::Event::Session(session::Event::Refresh), context);
@@ -453,6 +491,9 @@ impl Component for Shell {
                     .finish(Action::Audio, Some(clip), result.map(|_| None));
                 self.update_details(details::Event::Restored(opened, size), context);
                 self.update_library(grid::Event::Session(session::Event::Refresh), context);
+            }
+            Message::Finished(opened, output, clip, result) => {
+                self.finished(opened, output, clip, result, context);
             }
             Message::CloseRequested => _ = context.close_window(),
             Message::Settings(event) => match self.settings.handle(event) {
@@ -638,24 +679,79 @@ impl Shell {
         self.run_details(work, context);
     }
 
+    fn mark(&mut self, change: Change, context: &ComponentContext<Self>) {
+        self.update_details(details::Event::Mark(change), context);
+    }
+
     fn close_details(&mut self, context: &ComponentContext<Self>) {
         let work = self.details.close();
         self.run_details(work, context);
     }
 
-    /// Asks before leaving only for as long as the clip is being shared.
-    fn follow_sharing(&mut self) {
-        let sharing = self.details.is_sharing();
-        self.ask.set(sharing);
-        if self.leaving.is_some() {
-            let uploading = self.details.is_uploading();
-            let dialogs = self.library.dialogs_mut();
-            if sharing {
-                dialogs.interrupt(Dialog::StopSharing { uploading });
-            } else {
-                self.leaving = None;
-                dialogs.close();
+    /// Asks before leaving only for as long as something would be lost.
+    fn follow_leaving(&mut self) {
+        let details = &self.details;
+        let sharing = details.is_sharing();
+        let marks = details.has_unsaved_marks();
+        self.ask.set(sharing || marks);
+        let Some(message) = &self.leaving else {
+            return;
+        };
+        let loss = match (sharing && message.leaves(false), marks) {
+            (false, false) => None,
+            (false, true) => Some(Loss::Marks),
+            (true, true) => Some(Loss::MarksAndUpload),
+            (true, false) if details.is_uploading() => Some(Loss::Upload),
+            (true, false) => Some(Loss::Export),
+        };
+        let dialogs = self.library.dialogs_mut();
+        if let Some(loss) = loss {
+            dialogs.interrupt(Dialog::Leave(loss));
+        } else {
+            self.leaving = None;
+            dialogs.close();
+        }
+    }
+
+    fn finished(
+        &mut self,
+        opened: u32,
+        output: Output,
+        clip: PathBuf,
+        result: Result<Option<Done>, String>,
+        context: &ComponentContext<Self>,
+    ) {
+        // The user left during the upload, and expects nothing more from it.
+        if output == Output::Upload && !self.details.is_sharing_from(opened) {
+            return;
+        }
+        let done = matches!(result, Ok(Some(_)));
+        let action = match output {
+            Output::Save => Action::SaveCopy,
+            Output::SaveAs => Action::SaveAs,
+            Output::Copy => Action::Clip(ClipAction::Copy),
+            Output::Upload => Action::Share,
+        };
+        let mut about = clip;
+        let result = match result {
+            Ok(None) => Ok(None),
+            Ok(Some(Done::Saved(path))) => {
+                let label = recorder::saved_label(&path);
+                about = path;
+                Ok(Some(label))
             }
+            Ok(Some(Done::Copied)) => Ok(Some("Copied the screenshot".into())),
+            Ok(Some(Done::Uploaded(link))) => Ok(Some(share::copy_link("screenshot", &link))),
+            Err(e) => Err(match output {
+                Output::Save | Output::SaveAs => format!("Couldn't save the copy: {e}"),
+                Output::Copy => format!("Couldn't copy the screenshot: {e}"),
+                Output::Upload => format!("Couldn't upload the screenshot: {e}"),
+            }),
+        };
+        self.notices.finish(action, Some(about), result);
+        self.update_details(details::Event::Finished(opened, output, done), context);
+        if done && matches!(output, Output::Save | Output::SaveAs) {
+            self.update_library(grid::Event::Session(session::Event::Refresh), context);
         }
     }
 
@@ -676,6 +772,24 @@ impl Shell {
                 }
                 details::Work::Photo(id, path) => {
                     load(id, Box::new(move || details::decode_photo(&path)));
+                }
+                details::Work::Editor(id, path) => {
+                    load(id, Box::new(move || details::load_editor(&path)));
+                }
+                details::Work::Redraw => {
+                    let redraw = Message::Details(details::Event::Redraw);
+                    _ = context.sender().send(redraw);
+                }
+                details::Work::Output(opened, output, clip, picture) => {
+                    if output == Output::Upload {
+                        self.notices.0.remove(&Action::Share);
+                    }
+                    let owner = self.owner;
+                    context.spawn_background(move |_| {
+                        let result = annotate::run(output, picture, &clip, owner);
+                        let result = result.map_err(|e| share::reason(&e));
+                        Message::Finished(opened, output, clip, result)
+                    });
                 }
                 details::Work::OpenPlayer(id, path, mix, tracks) => {
                     let path = mix.as_ref().map_or(path, Mix::path);
@@ -763,7 +877,7 @@ impl Shell {
                 }
             }
         }
-        self.follow_sharing();
+        self.follow_leaving();
     }
 
     fn run(
@@ -964,7 +1078,7 @@ impl Shell {
                 .on_closed(context.callback(move |()| Message::DismissNotice(action)));
             let saved = notice.clip.as_ref().filter(|path| {
                 let found = || matches!(self.library.find(path), Some(Some(_)));
-                action == Action::Trim && self.details.path() != Some(path) && found()
+                action == Action::SaveCopy && self.details.path() != Some(path) && found()
             });
             // InfoBar has a place for a button, but windows-reactor doesn't offer it.
             let open = saved.cloned().map(|path| {
@@ -1088,6 +1202,19 @@ mod tests {
         }
         // Escape only stops editing.
         assert!(!Message::Key(Command::Cancel).leaves(true));
+    }
+
+    #[test]
+    fn leaving_with_marks_asks_first() {
+        let back = Message::Key(Command::Back);
+        let cancel = Message::Key(Command::Cancel);
+        for message in [&back, &cancel, &Message::CloseRequested] {
+            assert!(message.asks(true, false, true));
+            assert!(!message.asks(true, false, false));
+        }
+        assert!(back.asks(true, true, false));
+        assert!(!cancel.asks(true, true, false));
+        assert!(!Message::Key(Command::Undo).asks(true, true, true));
     }
 
     #[test]
