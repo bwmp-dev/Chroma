@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use protocol::{Mode, Request, Response, Screenshot};
 use std::io::{self, IsTerminal};
 
-const HELP: &str = "chroma-ctl capabilities | status | clip | screenshot [region|active|controls] [--save] | frame | request
+const HELP: &str = "chroma-ctl capabilities | status | clip | record start|stop | screenshot [region|active|controls] [--save] | frame | request
 Connects to the running chroma-service. Commands print one JSON reply.
 request reads one UTF-8 JSON line from stdin, for example \"GetConfig\" or {\"Screenshot\":{\"mode\":\"region\"}}.
 frame writes a JSON Frame header, a newline, then width × height × 4 bytes of top-down BGRX8.";
@@ -17,6 +17,11 @@ fn main() -> Result<()> {
         Some("capabilities") if args.len() == 1 => Request::Capabilities,
         Some("status") if args.len() == 1 => Request::Status,
         Some("clip") if args.len() == 1 => Request::SaveClip,
+        Some("record") => match args[1..].iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            ["start"] => Request::StartRecording,
+            ["stop"] => Request::StopRecording,
+            _ => bail!("{HELP}"),
+        },
         Some("frame") if args.len() == 1 => Request::DesktopFrame,
         Some("request") if args.len() == 1 => protocol::read_message(&mut io::stdin().lock())?
             .context("expected a JSON request on stdin")?,

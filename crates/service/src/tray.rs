@@ -4,9 +4,15 @@ use anyhow::Result;
 use protocol::{Mode, Screenshot};
 use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+
+const START_RECORDING: &str = "Start recording";
+
 pub struct Tray {
     icon: TrayIcon,
     pub save: MenuItem,
+    pub record: MenuItem,
+    /// The last status shown, as every change makes the system redraw.
+    shown: Option<(String, String)>,
     shots: Vec<(MenuItem, Screenshot)>,
     pub open: MenuItem,
     pub quit: MenuItem,
@@ -15,10 +21,11 @@ pub struct Tray {
 impl Tray {
     pub fn new(modes: &[Mode]) -> Result<Self> {
         let save = MenuItem::new("Save clip", true, None);
+        let record = MenuItem::new(START_RECORDING, true, None);
         let open = MenuItem::new("Open Chroma", true, None);
         let quit = MenuItem::new("Quit", true, None);
         let menu = Menu::new();
-        menu.append_items(&[&open, &save])?;
+        menu.append_items(&[&open, &save, &record])?;
         let mut shots = Vec::new();
         for (title, mode, save) in [
             ("Capture region", Mode::Region, false),
@@ -43,6 +50,8 @@ impl Tray {
             icon,
             shots,
             save,
+            record,
+            shown: None,
             open,
             quit,
         })
@@ -55,23 +64,52 @@ impl Tray {
             .map(|(_, shot)| *shot)
     }
 
-    pub fn update(&self, engine: &Engine) {
+    pub fn update(&mut self, engine: &Engine) {
         let status = engine.status();
         let config = engine.config();
         self.save.set_enabled(!config.screenshots_only);
-        let tooltip = match status.error {
+        self.record.set_enabled(!config.screenshots_only);
+        let recorded = status
+            .file_recording
+            .map(|recording| elapsed(recording.seconds));
+        let action = recorded.as_ref().map_or_else(
+            || START_RECORDING.to_owned(),
+            |time| format!("Stop recording ({time})"),
+        );
+        let tooltip = match (status.error, recorded) {
             _ if config.screenshots_only => "Chroma: Screenshots only".into(),
-            Some(error) => format!("Chroma: {error}"),
-            None => format!(
+            (Some(error), _) => format!("Chroma: {error}"),
+            (None, Some(time)) => format!("Chroma: recording to a file, {time}"),
+            (None, None) => format!(
                 "Chroma: last {}s ready ({})",
                 config.replay_seconds, config.hotkey
             ),
         };
         // Windows caps tray tooltips at 127 characters.
         let tooltip: String = tooltip.chars().take(127).collect();
+        let shown = Some((action, tooltip));
+        if self.shown == shown {
+            return;
+        }
+        self.shown = shown;
+        let Some((action, tooltip)) = &self.shown else {
+            return;
+        };
+        self.record.set_text(action);
         if let Err(e) = self.icon.set_tooltip(Some(tooltip)) {
             log(&format!("tray: setting tooltip failed: {e}"));
         }
+    }
+}
+
+/// `m:ss`, or `h:mm:ss` from an hour on.
+fn elapsed(seconds: f32) -> String {
+    let total = seconds as u64;
+    let (hours, minutes, seconds) = (total / 3600, total / 60 % 60, total % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
     }
 }
 

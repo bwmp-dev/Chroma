@@ -1,6 +1,7 @@
 //! Chroma v1 uses one UTF-8 JSON request and reply per line, at most 1 MiB each.
 //! A client can reconnect for every call. Ask for "Capabilities" before choosing controls.
-//! "SaveClip" returns a local file path. {"Screenshot":{"mode":"region"}} starts a picker.
+//! "SaveClip" returns a local file path. "StartRecording" writes everything to a file until
+//! "StopRecording", which returns its path. {"Screenshot":{"mode":"region"}} starts a picker.
 //! "DesktopFrame" returns a Frame header followed immediately by width × height × 4
 //! bytes of top-down BGRX8. Coordinates are physical pixels relative to the desktop origin.
 //! Non-Rust clients can also pipe a request to chroma-ctl request instead of opening IPC.
@@ -63,6 +64,10 @@ pub struct Config {
     /// Adds each source as an editable track after the mix.
     pub separate_audio_tracks: bool,
     pub hotkey: String,
+    /// More shortcuts that save a clip, each with its own length.
+    pub save_shortcuts: Vec<SaveShortcut>,
+    /// Starts and stops recording to a file.
+    pub record_hotkey: Option<String>,
     /// Region, window/control and active window, in SCREENSHOT_MODES order.
     pub screenshot_hotkeys: [String; 3],
     /// Save a clip when one of `voice_phrases` is heard.
@@ -71,6 +76,7 @@ pub struct Config {
     /// Endpoint ID of the microphone voice phrases are heard on; `None` uses `mic_device`.
     pub voice_device: Option<String>,
     pub notify_on_save: bool,
+    pub sound_on_save: bool,
     /// Delete the oldest clips that aren't favorites once the folder passes this size, in GB.
     pub cleanup_max_gb: Option<u32>,
     /// Delete clips that aren't favorites once they are older than this many days.
@@ -139,6 +145,14 @@ impl<'de> Deserialize<'de> for VoicePhrase {
     }
 }
 
+/// A shortcut that saves a clip; `seconds` overrides the replay length for that shortcut.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SaveShortcut {
+    pub hotkey: String,
+    #[serde(default)]
+    pub seconds: Option<u32>,
+}
+
 pub const SCREENSHOT_MODES: [Mode; 3] = [Mode::Region, Mode::Controls, Mode::Active];
 
 pub const SHORTCUT_LABELS: [&str; 4] = [
@@ -148,11 +162,30 @@ pub const SHORTCUT_LABELS: [&str; 4] = [
     "Active window",
 ];
 
-pub fn validate_shortcuts(keys: [&str; 4]) -> Result<(), String> {
+pub const RECORD_SHORTCUT_LABEL: &str = "Record to file";
+/// Extra save shortcuts are named after this and their position, counted from one.
+pub const SAVE_SHORTCUT_LABEL: &str = "Extra shortcut";
+
+/// Checks every shortcut together; `keys` starts with the ones named by [`SHORTCUT_LABELS`].
+pub fn validate_shortcuts(
+    keys: [&str; 4],
+    record: Option<&str>,
+    extra: &[SaveShortcut],
+) -> Result<(), String> {
     let mut assigned = std::collections::HashMap::new();
-    for (label, text) in SHORTCUT_LABELS.into_iter().zip(keys) {
+    let keys = SHORTCUT_LABELS
+        .into_iter()
+        .map(String::from)
+        .zip(keys)
+        .chain(record.map(|key| (RECORD_SHORTCUT_LABEL.into(), key)))
+        .chain(
+            (1..)
+                .map(|number| format!("{SAVE_SHORTCUT_LABEL} {number}"))
+                .zip(extra.iter().map(|shortcut| shortcut.hotkey.as_str())),
+        );
+    for (label, text) in keys {
         let key = canonical_hotkey(text).map_err(|error| format!("{label}: {error}"))?;
-        if let Some(other) = assigned.insert(key.clone(), label) {
+        if let Some(other) = assigned.insert(key.clone(), label.clone()) {
             return Err(format!(
                 "{label}: {key} is assigned more than once. It is also used for {other}."
             ));
@@ -260,12 +293,15 @@ impl Default for Config {
             mic_volume: 1.0,
             separate_audio_tracks: false,
             hotkey: "Alt+F10".into(),
+            save_shortcuts: Vec::new(),
+            record_hotkey: None,
             screenshot_hotkeys: ["PrintScreen", "Ctrl+PrintScreen", "Alt+PrintScreen"]
                 .map(String::from),
             voice_clip: false,
             voice_phrases: vec![VoicePhrase::new("clip that"), VoicePhrase::new("clip it")],
             voice_device: None,
             notify_on_save: true,
+            sound_on_save: true,
             cleanup_max_gb: None,
             cleanup_max_days: None,
             clips_dir: default_clips_dir(),
@@ -404,7 +440,21 @@ impl Config {
             }
         }
         let [region, controls, active] = &self.screenshot_hotkeys;
-        validate_shortcuts([&self.hotkey, region, controls, active])?;
+        validate_shortcuts(
+            [&self.hotkey, region, controls, active],
+            self.record_hotkey.as_deref(),
+            &self.save_shortcuts,
+        )?;
+        for (number, shortcut) in (1..).zip(&self.save_shortcuts) {
+            if let Some(seconds) = shortcut.seconds
+                && !(1..=self.replay_seconds).contains(&seconds)
+            {
+                return Err(format!(
+                    "{SAVE_SHORTCUT_LABEL} {number} can save between 1 and {} seconds, the replay length",
+                    self.replay_seconds
+                ));
+            }
+        }
         if self.voice_clip
             && self
                 .voice_phrases
@@ -439,6 +489,15 @@ impl Config {
             return Err("Clips folder can't be empty".into());
         }
         Ok(())
+    }
+
+    /// Every shortcut's keys.
+    pub fn hotkeys(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(&self.hotkey)
+            .chain(&self.screenshot_hotkeys)
+            .chain(&self.record_hotkey)
+            .chain(self.save_shortcuts.iter().map(|shortcut| &shortcut.hotkey))
+            .map(String::as_str)
     }
 
     /// The listed game with this executable, matched case-insensitively.
@@ -725,6 +784,10 @@ pub enum Request {
     DesktopFrame,
     Status,
     SaveClip,
+    /// Writes what is captured to a file until [`Request::StopRecording`], alongside replay.
+    StartRecording,
+    /// Finishes the file and replies with [`Response::ClipSaved`].
+    StopRecording,
     /// Collect five seconds of the active mix as mono PCM, without creating a clip.
     TestAudio,
     GetConfig,
@@ -787,6 +850,16 @@ pub struct Status {
     pub error: Option<String>,
     /// The most recent phrase the voice recognizer heard, for checking the microphone setup.
     pub last_heard: Option<HeardPhrase>,
+    /// The recording being written to a file. `recording` is only about the replay buffer.
+    pub file_recording: Option<FileRecording>,
+    /// Why the last recording to a file ended by itself; cleared when another one starts.
+    pub file_recording_error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct FileRecording {
+    /// Time since it was started.
+    pub seconds: f32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -1092,6 +1165,68 @@ mod tests {
         .unwrap();
         assert_eq!(config.voice_phrases[0], VoicePhrase::new("clip that"));
         assert_eq!(config.voice_phrases[1].seconds, Some(20));
+    }
+
+    #[test]
+    fn extra_save_shortcuts_are_optional_and_fit_the_replay_length() {
+        let mut config: Config = serde_json::from_str(r#"{"hotkey":"Alt+F10"}"#).unwrap();
+        assert!(config.save_shortcuts.is_empty() && config.record_hotkey.is_none());
+        assert!(config.sound_on_save);
+        config.save_shortcuts =
+            serde_json::from_str(r#"[{"hotkey":"Alt+F8","seconds":30},{"hotkey":"Alt+F9"}]"#)
+                .unwrap();
+        assert_eq!(config.save_shortcuts[1].seconds, None);
+        config.validate().unwrap();
+        let saved = serde_json::to_string(&config).unwrap();
+        assert_eq!(serde_json::from_str::<Config>(&saved).unwrap(), config);
+        for seconds in [0, 31] {
+            config.save_shortcuts[0].seconds = Some(seconds);
+            assert_eq!(
+                config.validate().unwrap_err(),
+                "Extra shortcut 1 can save between 1 and 30 seconds, the replay length"
+            );
+        }
+    }
+
+    #[test]
+    fn every_shortcut_is_checked_for_conflicts() {
+        let shortcut = |hotkey: &str| SaveShortcut {
+            hotkey: hotkey.into(),
+            seconds: None,
+        };
+        let with = |record: Option<&str>, extra: &[&str]| {
+            Config {
+                record_hotkey: record.map(String::from),
+                save_shortcuts: extra.iter().map(|key| shortcut(key)).collect(),
+                ..Config::default()
+            }
+            .validate()
+        };
+        assert_eq!(with(Some("Alt+F9"), &["Alt+F7", "Alt+F8"]), Ok(()));
+        let conflicts: [(Option<&str>, &[&str], &str); 5] = [
+            (Some("alt + f10"), &[], "Record to file: Alt+F10"),
+            (Some("Alt+PrtSc"), &[], "Record to file: Alt+PrintScreen"),
+            (None, &["ALT+F10"], "Extra shortcut 1: Alt+F10"),
+            (None, &["F7", "f7"], "Extra shortcut 2: F7"),
+            (Some("F7"), &["F6", "F7"], "Extra shortcut 2: F7"),
+        ];
+        for (record, extra, message) in conflicts {
+            assert!(with(record, extra).unwrap_err().starts_with(message));
+        }
+        assert!(
+            with(None, &[""])
+                .unwrap_err()
+                .starts_with("Extra shortcut 1: ")
+        );
+    }
+
+    #[test]
+    fn replies_from_an_older_recorder_still_load() {
+        let status: Status = serde_json::from_str(r#"{"recording":true}"#).unwrap();
+        assert!(status.recording && status.file_recording.is_none());
+        let old = r#"{"version":1,"replay":true,"screenshot_modes":[],"desktop_frame":false}"#;
+        let capabilities: Capabilities = serde_json::from_str(old).unwrap();
+        assert!(!capabilities.file_recording);
     }
 
     #[test]

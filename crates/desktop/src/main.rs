@@ -31,6 +31,8 @@ gpui_kit_assets::icon_assets!(
     ExtraIcons,
     [
         Camera,
+        Circle,
+        Square,
         Move,
         ArrowUpRight,
         Highlighter,

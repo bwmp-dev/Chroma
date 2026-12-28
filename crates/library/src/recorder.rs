@@ -100,6 +100,15 @@ pub fn save_clip() -> Result<PathBuf, String> {
     saved_clip(protocol::send(&Request::SaveClip))
 }
 
+pub fn start_recording() -> Result<(), String> {
+    recording_started(protocol::send(&Request::StartRecording))
+}
+
+/// Finishes the recording and returns its file.
+pub fn stop_recording() -> Result<PathBuf, String> {
+    saved_clip(protocol::send(&Request::StopRecording))
+}
+
 pub fn saved_label(path: &Path) -> String {
     let name = path.file_name().unwrap_or(path.as_os_str());
     format!("Saved {}", name.display())
@@ -116,6 +125,15 @@ fn saved_clip(reply: io::Result<Response>) -> Result<PathBuf, String> {
     match reply {
         Ok(Response::ClipSaved(path)) => Ok(path),
         Ok(Response::Error(e)) => Err(format!("Couldn't save clip: {e}")),
+        Ok(other) => Err(format!("Unexpected response from the recorder: {other:?}")),
+        Err(e) => Err(format!("Couldn't reach the recorder: {e}")),
+    }
+}
+
+fn recording_started(reply: io::Result<Response>) -> Result<(), String> {
+    match reply {
+        Ok(Response::Ok) => Ok(()),
+        Ok(Response::Error(e)) => Err(format!("Couldn't start recording: {e}")),
         Ok(other) => Err(format!("Unexpected response from the recorder: {other:?}")),
         Err(e) => Err(format!("Couldn't reach the recorder: {e}")),
     }
@@ -187,6 +205,19 @@ mod tests {
         );
         assert_eq!(
             saved_clip(Err(refused())),
+            Err("Couldn't reach the recorder: refused".into())
+        );
+    }
+
+    #[test]
+    fn a_recording_starts_or_gives_a_reason() {
+        assert_eq!(recording_started(Ok(Response::Ok)), Ok(()));
+        assert_eq!(
+            recording_started(Ok(Response::Error("recorder is not running".into()))),
+            Err("Couldn't start recording: recorder is not running".into())
+        );
+        assert_eq!(
+            recording_started(Err(refused())),
             Err("Couldn't reach the recorder: refused".into())
         );
     }

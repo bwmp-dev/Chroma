@@ -27,6 +27,9 @@ pub struct Capabilities {
     pub configurable_replay: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub per_app_audio: bool,
+    /// Whether what is captured can be recorded to a file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub file_recording: bool,
     pub screenshot_modes: Vec<Mode>,
     pub desktop_frame: bool,
 }

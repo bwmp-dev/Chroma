@@ -53,8 +53,13 @@ mod capture;
 #[cfg(any(windows, target_os = "linux"))]
 mod discovery;
 #[cfg(any(windows, target_os = "linux"))]
+mod recording;
+#[cfg(any(windows, target_os = "linux"))]
 mod replay;
 mod screenshots;
+#[cfg_attr(target_os = "linux", path = "linux/sound.rs")]
+#[cfg(any(windows, target_os = "linux"))]
+mod sound;
 
 #[cfg(not(any(windows, target_os = "linux")))]
 mod util {

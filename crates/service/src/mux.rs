@@ -3,18 +3,21 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 use media::mp4::{self, Media, Sample, SampleEntry, Track};
 
-use crate::buffer::{Clip, Packet};
+use crate::buffer::{Clip, Packet, VideoFormat};
 use crate::util::{HNS_PER_SEC, clip_time};
 
-const VIDEO_TIMESCALE: u32 = 90_000;
-const AUDIO_TIMESCALE: u32 = 48_000;
-const AAC_FRAME_SAMPLES: u32 = 1024;
+pub const VIDEO_TIMESCALE: u32 = 90_000;
+pub const AUDIO_TIMESCALE: u32 = 48_000;
+pub const AAC_FRAME_SAMPLES: u32 = 1024;
 pub const AAC_BITRATE: u32 = 160_000;
 
 /// A free path for a new clip, named after `game` when one was being recorded.
 pub fn clip_path(dir: &Path, game: Option<&str>) -> PathBuf {
     let (date, time) = clip_time();
-    let stem = protocol::clip_stem(game, date, time);
+    free_path(dir, &protocol::clip_stem(game, date, time))
+}
+
+pub fn free_path(dir: &Path, stem: &str) -> PathBuf {
     let mut path = dir.join(format!("{stem}.mp4"));
     let mut n = 2;
     while path.exists() {
@@ -36,13 +39,8 @@ fn durations(packets: &[Packet], timescale: u32, last: u32) -> Vec<u32> {
     out
 }
 
-pub fn write_clip(path: &Path, clip: &Clip) -> Result<()> {
-    if clip.video.is_empty() {
-        bail!("no video in buffer");
-    }
-    let format = &clip.format;
-    let frame = VIDEO_TIMESCALE / format.fps.max(1);
-    let mut tracks = vec![Track {
+pub fn video_track(format: &VideoFormat, samples: Vec<Sample>) -> Track {
+    Track {
         media: Media::Video {
             width: format.width,
             height: format.height,
@@ -51,39 +49,53 @@ pub fn write_clip(path: &Path, clip: &Clip) -> Result<()> {
         timescale: VIDEO_TIMESCALE,
         entry: SampleEntry::Video(format.codec.clone()),
         enabled: true,
-        samples: clip
-            .video
+        samples,
+    }
+}
+
+pub fn audio_track(index: usize, name: &str, samples: Vec<Sample>) -> Track {
+    Track {
+        media: Media::Audio,
+        name: name.into(),
+        timescale: AUDIO_TIMESCALE,
+        entry: SampleEntry::Aac {
+            channels: 2,
+            sample_rate: AUDIO_TIMESCALE,
+            bitrate: AAC_BITRATE,
+        },
+        // Players play the first audio track; the separate ones are for editing.
+        enabled: index == 0,
+        samples,
+    }
+}
+
+pub fn write_clip(path: &Path, clip: &Clip) -> Result<()> {
+    if clip.video.is_empty() {
+        bail!("no video in buffer");
+    }
+    let frame = VIDEO_TIMESCALE / clip.format.fps.max(1);
+    let video = clip
+        .video
+        .iter()
+        .zip(durations(&clip.video, VIDEO_TIMESCALE, frame))
+        .map(|(packet, duration)| Sample {
+            duration,
+            sync: packet.keyframe,
+            data: packet.data.clone(),
+        })
+        .collect();
+    let mut tracks = vec![video_track(&clip.format, video)];
+    for (index, audio) in clip.audio.iter().enumerate() {
+        let samples = audio
+            .packets
             .iter()
-            .zip(durations(&clip.video, VIDEO_TIMESCALE, frame))
-            .map(|(packet, duration)| Sample {
-                duration,
-                sync: packet.keyframe,
+            .map(|packet| Sample {
+                duration: AAC_FRAME_SAMPLES,
+                sync: true,
                 data: packet.data.clone(),
             })
-            .collect(),
-    }];
-    for (index, audio) in clip.audio.iter().enumerate() {
-        tracks.push(Track {
-            media: Media::Audio,
-            name: audio.name.clone(),
-            timescale: AUDIO_TIMESCALE,
-            entry: SampleEntry::Aac {
-                channels: 2,
-                sample_rate: AUDIO_TIMESCALE,
-                bitrate: AAC_BITRATE,
-            },
-            // Players play the first audio track; the separate ones are for editing.
-            enabled: index == 0,
-            samples: audio
-                .packets
-                .iter()
-                .map(|packet| Sample {
-                    duration: AAC_FRAME_SAMPLES,
-                    sync: true,
-                    data: packet.data.clone(),
-                })
-                .collect(),
-        });
+            .collect();
+        tracks.push(audio_track(index, &audio.name, samples));
     }
     mp4::write_file(path, &tracks)
 }
@@ -91,7 +103,7 @@ pub fn write_clip(path: &Path, clip: &Clip) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::buffer::{AudioTrack, VideoFormat};
+    use crate::buffer::AudioTrack;
     use bytes::Bytes;
     use media::mp4::VideoCodec;
 

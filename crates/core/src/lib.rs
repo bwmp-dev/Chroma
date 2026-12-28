@@ -11,6 +11,8 @@ pub trait Replay: Send + Sync {
     fn status(&self) -> Status;
     fn test_audio(&self) -> Result<Vec<i16>>;
     fn save(&self) -> Result<std::path::PathBuf>;
+    fn start_recording(&self) -> Result<()>;
+    fn stop_recording(&self) -> Result<std::path::PathBuf>;
     fn config(&self) -> Config;
     fn configure(&self, config: Config) -> Result<()>;
     fn windows(&self) -> Result<Vec<OpenWindow>>;
@@ -40,6 +42,7 @@ impl Service {
             replay: self.replay.as_ref().is_some_and(|r| r.replay_enabled()),
             configurable_replay: self.replay.is_some(),
             per_app_audio: cfg!(windows) && self.replay.is_some(),
+            file_recording: self.replay.as_ref().is_some_and(|r| r.replay_enabled()),
             screenshot_modes: self.screenshots.modes().to_vec(),
             desktop_frame: self.screenshots.has_desktop_frame(),
         }
@@ -76,6 +79,11 @@ impl Service {
             }
             Request::TestAudio => Response::AudioSample(recorder()?.test_audio()?),
             Request::SaveClip => Response::ClipSaved(recorder()?.save()?),
+            Request::StartRecording => {
+                recorder()?.start_recording()?;
+                Response::Ok
+            }
+            Request::StopRecording => Response::ClipSaved(recorder()?.stop_recording()?),
             Request::GetConfig => Response::Config(recorder()?.config()),
             Request::SetConfig(config) => {
                 config.validate().map_err(anyhow::Error::msg)?;

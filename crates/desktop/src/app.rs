@@ -93,6 +93,9 @@ pub struct ChromaApp {
     /// Open windows, for choosing what to record from the top bar.
     windows: Vec<WindowTarget>,
     saving: bool,
+    /// Whether a recording is being started or stopped.
+    switching_recording: bool,
+    dismissed_recording_error: Option<String>,
     search: Entity<InputState>,
     searching: bool,
     viewer: bool,
@@ -216,6 +219,8 @@ impl ChromaApp {
             recorder: RecorderState::Connecting,
             windows: Vec::new(),
             saving: false,
+            switching_recording: false,
+            dismissed_recording_error: None,
             search,
             searching: false,
             viewer: false,
@@ -645,6 +650,126 @@ impl ChromaApp {
         .detach();
     }
 
+    fn toggle_recording(&mut self, stop: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.switching_recording = true;
+        self.dismissed_recording_error = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let (result, state) = cx
+                .background_spawn(async move {
+                    let result = if stop {
+                        recorder::stop_recording().map(Some)
+                    } else {
+                        recorder::start_recording().map(|()| None)
+                    };
+                    (result, query_status())
+                })
+                .await;
+            this.update_in(cx, |app, window, cx| {
+                app.switching_recording = false;
+                match result {
+                    Ok(Some(path)) => window
+                        .push_notification(Notification::success(recorder::saved_label(&path)), cx),
+                    Ok(None) => {}
+                    Err(error) => window.push_notification(Notification::error(error), cx),
+                }
+                app.set_recorder_state(state, cx);
+            })
+        })
+        .detach();
+    }
+
+    fn render_record_button(
+        &self,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let RecorderState::Running(status) = &self.recorder else {
+            return None;
+        };
+        if !status.capabilities.file_recording {
+            return None;
+        }
+        let recording = status.file_recording;
+        let hotkey = self.config.as_ref().and_then(|c| c.record_hotkey.clone());
+        let action = if recording.is_some() {
+            "Stop recording"
+        } else {
+            "Record to a file"
+        };
+        Some(
+            Button::new("record-file")
+                .outline()
+                .small()
+                .map(|button| match recording {
+                    Some(recording) => button
+                        .icon(
+                            Icon::new(gpui_kit_assets::IconName::Square)
+                                .text_color(cx.theme().danger),
+                        )
+                        .label(format_duration(f64::from(recording.seconds.floor()))),
+                    None => button
+                        .icon(gpui_kit_assets::IconName::Circle)
+                        .when(!compact, |button| button.label("Record")),
+                })
+                .accessibility_label(action)
+                .tooltip(match hotkey {
+                    Some(hotkey) => format!("{action} ({hotkey})"),
+                    None => action.to_owned(),
+                })
+                .loading(self.switching_recording)
+                .disabled(self.switching_recording || (recording.is_none() && !status.recording))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.toggle_recording(recording.is_some(), window, cx)
+                })),
+        )
+    }
+
+    /// Why the last recording to a file ended by itself, until it's dismissed.
+    fn recording_error(&self) -> Option<&String> {
+        let RecorderState::Running(status) = &self.recorder else {
+            return None;
+        };
+        status
+            .file_recording_error
+            .as_ref()
+            .filter(|error| self.dismissed_recording_error.as_ref() != Some(error))
+    }
+
+    fn render_recording_error(&self, error: String, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        h_flex()
+            .flex_none()
+            .px_4()
+            .py_2()
+            .gap_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.danger.opacity(0.1))
+            .child(
+                Icon::new(IconName::TriangleAlert)
+                    .small()
+                    .text_color(theme.danger),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_sm()
+                    .child(format!("Recording to a file stopped: {error}")),
+            )
+            .child(
+                Button::new("dismiss-recording-error")
+                    .outline()
+                    .xsmall()
+                    .label("Dismiss")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.dismissed_recording_error = Some(error.clone());
+                        cx.notify();
+                    })),
+            )
+    }
+
     fn start_recorder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match recorder::start() {
             Ok(()) => {
@@ -824,6 +949,7 @@ impl ChromaApp {
             }
             _ => None,
         };
+        let record_button = self.render_record_button(compact, cx);
         let theme = cx.theme();
         let (dot, title, detail): (Hsla, SharedString, Option<SharedString>) = match &self.recorder
         {
@@ -1012,6 +1138,7 @@ impl ChromaApp {
             .when(!screenshot_modes.is_empty(), |this| {
                 this.child(Self::screenshot_menu(screenshot_modes, compact))
             })
+            .children(record_button)
             .when(!self.screenshots_only(), |bar| {
                 bar.child(
                     Button::new("save-clip")
@@ -1752,6 +1879,9 @@ impl Render for ChromaApp {
             }
         };
 
+        let recording_error = (!in_settings && !viewing)
+            .then(|| self.recording_error().cloned())
+            .flatten();
         v_flex()
             .size_full()
             .key_context(APP_CONTEXT)
@@ -1765,6 +1895,9 @@ impl Render for ChromaApp {
             })
             .when(!in_settings && !viewing && self.failed_checks > 0, |this| {
                 this.child(self.render_check_banner(cx))
+            })
+            .when_some(recording_error, |this, error| {
+                this.child(self.render_recording_error(error, cx))
             })
             .child(body)
     }

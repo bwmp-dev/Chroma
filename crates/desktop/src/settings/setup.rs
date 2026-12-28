@@ -85,7 +85,14 @@ impl SettingsPanel {
             }
             Step::Shortcuts => {
                 let keys = self.hotkeys.each_ref().map(|input| input.read(cx).value());
-                match protocol::validate_shortcuts(keys.each_ref().map(|k| k.trim())) {
+                let valid = self.read_save_shortcuts(cx).and_then(|extra| {
+                    protocol::validate_shortcuts(
+                        keys.each_ref().map(|k| k.trim()),
+                        self.read_record_hotkey(cx).as_deref(),
+                        &extra,
+                    )
+                });
+                match valid {
                     Ok(()) => self.setup = Some(Step::Storage),
                     Err(e) => self.message = Some(Message::Error(e.into())),
                 }

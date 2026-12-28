@@ -57,8 +57,8 @@ pub fn register() -> Result<()> {
     Ok(())
 }
 
-/// Shows "Clip saved"; clicking it opens the clip in the default player.
-pub fn clip_saved(path: &Path, seconds: f32) -> Result<()> {
+/// Says that `path` was saved; clicking it opens the file in the default player.
+pub fn saved(title: &str, path: &Path, seconds: f32) -> Result<()> {
     let _com = crate::com::ComThread::mta()?;
     let preview =
         crate::thumbnail::preview(path, seconds).and_then(|png| match store_preview(&png) {
@@ -68,15 +68,35 @@ pub fn clip_saved(path: &Path, seconds: f32) -> Result<()> {
                 None
             }
         });
-    let xml = toast_xml(path, seconds, preview.as_ref().map(|file| file.path()));
-    let document = XmlDocument::new()?;
-    document.LoadXml(&HSTRING::from(xml))?;
-    let toast = ToastNotification::CreateToastNotification(&document)?;
-    ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_ID))?.Show(&toast)?;
+    show(&toast_xml(
+        title,
+        path,
+        seconds,
+        preview.as_ref().map(|file| file.path()),
+    ))?;
     // Windows loads local toast images asynchronously after Show returns.
     if preview.is_some() {
         std::thread::sleep(std::time::Duration::from_secs(30));
     }
+    Ok(())
+}
+
+/// Says why a recording ended by itself. It's shown even when notifications for saved clips are
+/// off, as whoever is recording a game can't see it anywhere else.
+pub fn recording_failed(error: &str) -> Result<()> {
+    let _com = crate::com::ComThread::mta()?;
+    register()?;
+    show(&format!(
+        r#"<toast><visual><binding template="ToastGeneric"><text>Recording stopped</text><text>{}</text></binding></visual></toast>"#,
+        escape(error)
+    ))
+}
+
+fn show(xml: &str) -> Result<()> {
+    let document = XmlDocument::new()?;
+    document.LoadXml(&HSTRING::from(xml))?;
+    let toast = ToastNotification::CreateToastNotification(&document)?;
+    ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_ID))?.Show(&toast)?;
     Ok(())
 }
 
@@ -90,7 +110,7 @@ fn store_preview(png: &[u8]) -> std::io::Result<tempfile::NamedTempFile> {
     Ok(file)
 }
 
-fn toast_xml(path: &Path, seconds: f32, preview: Option<&Path>) -> String {
+fn toast_xml(title: &str, path: &Path, seconds: f32, preview: Option<&Path>) -> String {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let image = preview
         .map(|p| {
@@ -101,7 +121,7 @@ fn toast_xml(path: &Path, seconds: f32, preview: Option<&Path>) -> String {
         })
         .unwrap_or_default();
     format!(
-        r#"<toast activationType="protocol" launch="{uri}"><visual><binding template="ToastGeneric">{image}<text>Clip saved</text><text>{name} · {seconds:.0} s</text></binding></visual><audio silent="true"/></toast>"#,
+        r#"<toast activationType="protocol" launch="{uri}"><visual><binding template="ToastGeneric">{image}<text>{title}</text><text>{name} · {seconds:.0} s</text></binding></visual><audio silent="true"/></toast>"#,
         uri = escape(&file_uri(path)),
         name = escape(&name),
     )
@@ -134,10 +154,10 @@ mod tests {
     fn notification_uses_temporary_image_or_text_only() {
         let clip = Path::new(r"C:\Clips\A & B.mp4");
         let png = Path::new(r"C:\Cache\foo #1.png");
-        let xml = toast_xml(clip, 12., Some(png));
+        let xml = toast_xml("Clip saved", clip, 12., Some(png));
         assert!(xml.contains("file:///C:/Cache/foo%20%231.png"));
         assert!(xml.contains("A &amp; B.mp4"));
-        assert!(!toast_xml(clip, 12., None).contains("<image"));
+        assert!(!toast_xml("Clip saved", clip, 12., None).contains("<image"));
     }
 
     #[test]

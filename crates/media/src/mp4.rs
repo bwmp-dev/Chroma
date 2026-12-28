@@ -12,6 +12,9 @@ use bytes::Bytes;
 
 use crate::bitstream::{BitReader, unescape};
 
+mod recording;
+pub use recording::Recording;
+
 const MOVIE_TIMESCALE: u32 = 1000;
 static NEXT_WRITE: AtomicU64 = AtomicU64::new(0);
 
@@ -64,6 +67,38 @@ pub struct Track {
     pub samples: Vec<Sample>,
 }
 
+/// What a track's sample tables hold, without the samples themselves.
+#[derive(Default)]
+struct SampleTable {
+    /// Runs of samples with the same duration.
+    durations: Vec<(u32, u32)>,
+    sizes: Vec<u32>,
+    /// One-based indexes of the sync samples.
+    sync: Vec<u32>,
+    /// File offset and sample count of each run of adjacent samples.
+    chunks: Vec<(u64, u32)>,
+}
+
+impl SampleTable {
+    fn push(&mut self, duration: u32, sync: bool, size: u32) {
+        match self.durations.last_mut() {
+            Some((count, delta)) if *delta == duration => *count += 1,
+            _ => self.durations.push((1, duration)),
+        }
+        self.sizes.push(size);
+        if sync {
+            self.sync.push(self.sizes.len() as u32);
+        }
+    }
+
+    fn duration(&self) -> u64 {
+        self.durations
+            .iter()
+            .map(|&(count, delta)| count as u64 * delta as u64)
+            .sum()
+    }
+}
+
 /// Writes under a temporary name and renames, so a clip library never lists a half-written file.
 pub fn write_file(path: &Path, tracks: &[Track]) -> Result<()> {
     if let Some(dir) = path.parent() {
@@ -104,9 +139,9 @@ fn write(file: File, tracks: &[Track]) -> Result<()> {
 
     let ftyp = ftyp(tracks);
     // Chunk offsets are stored as 64-bit values, so the moov size doesn't depend on them.
-    let moov_size = moov(tracks, &order, 0).len() as u64;
+    let moov_size = moov(tracks, &sample_tables(tracks, &order, 0), &[]).len() as u64;
     let data_start = ftyp.len() as u64 + moov_size + mdat_header;
-    let moov = moov(tracks, &order, data_start);
+    let moov = moov(tracks, &sample_tables(tracks, &order, data_start), &[]);
 
     let mut out = BufWriter::with_capacity(1 << 20, file);
     out.write_all(&ftyp)?;
@@ -164,20 +199,21 @@ fn ftyp(tracks: &[Track]) -> Vec<u8> {
     out
 }
 
-fn moov(tracks: &[Track], order: &[(usize, usize)], data_start: u64) -> Vec<u8> {
-    let mut offsets: Vec<Vec<u64>> = tracks
-        .iter()
-        .map(|t| Vec::with_capacity(t.samples.len()))
-        .collect();
+fn sample_tables(tracks: &[Track], order: &[(usize, usize)], data_start: u64) -> Vec<SampleTable> {
+    let mut tables: Vec<SampleTable> = tracks.iter().map(|_| SampleTable::default()).collect();
     let mut position = data_start;
     for &(t, s) in order {
-        offsets[t].push(position);
-        position += tracks[t].samples[s].data.len() as u64;
+        let sample = &tracks[t].samples[s];
+        tables[t].chunks.push((position, 1));
+        tables[t].push(sample.duration, sample.sync, sample.data.len() as u32);
+        position += sample.data.len() as u64;
     }
-    let durations: Vec<u64> = tracks
-        .iter()
-        .map(|t| t.samples.iter().map(|s| s.duration as u64).sum())
-        .collect();
+    tables
+}
+
+/// `extra` is appended to the box as it is.
+fn moov(tracks: &[Track], tables: &[SampleTable], extra: &[u8]) -> Vec<u8> {
+    let durations: Vec<u64> = tables.iter().map(SampleTable::duration).collect();
     let movie_duration = tracks
         .iter()
         .zip(&durations)
@@ -202,8 +238,9 @@ fn moov(tracks: &[Track], order: &[(usize, usize)], data_start: u64) -> Vec<u8> 
         for (index, track) in tracks.iter().enumerate() {
             let duration = durations[index];
             let movie = duration * MOVIE_TIMESCALE as u64 / track.timescale as u64;
-            trak(b, track, index as u32 + 1, duration, movie, &offsets[index]);
+            trak(b, track, index as u32 + 1, duration, movie, &tables[index]);
         }
+        b.extend_from_slice(extra);
     });
     out
 }
@@ -214,7 +251,7 @@ fn trak(
     id: u32,
     duration: u64,
     movie_duration: u64,
-    offsets: &[u64],
+    table: &SampleTable,
 ) {
     write_box(out, b"trak", |b| {
         let flags = if track.enabled { 0x3 } else { 0x2 };
@@ -269,61 +306,57 @@ fn trak(
                         write_full_box(b, b"url ", 0, 1, |_| {});
                     });
                 });
-                stbl(b, track, offsets);
+                stbl(b, track, table);
             });
         });
     });
 }
 
-fn stbl(out: &mut Vec<u8>, track: &Track, offsets: &[u64]) {
+fn stbl(out: &mut Vec<u8>, track: &Track, table: &SampleTable) {
     write_box(out, b"stbl", |b| {
         write_full_box(b, b"stsd", 0, 0, |b| {
             put_u32(b, 1);
             sample_entry(b, track);
         });
-        let mut runs: Vec<(u32, u32)> = Vec::new();
-        for sample in &track.samples {
-            match runs.last_mut() {
-                Some((count, delta)) if *delta == sample.duration => *count += 1,
-                _ => runs.push((1, sample.duration)),
-            }
-        }
         write_full_box(b, b"stts", 0, 0, |b| {
-            put_u32(b, runs.len() as u32);
-            for (count, delta) in &runs {
+            put_u32(b, table.durations.len() as u32);
+            for (count, delta) in &table.durations {
                 put_u32(b, *count);
                 put_u32(b, *delta);
             }
         });
-        if track.samples.iter().any(|s| !s.sync) {
-            let sync: Vec<u32> = (1..)
-                .zip(&track.samples)
-                .filter(|(_, s)| s.sync)
-                .map(|(i, _)| i)
-                .collect();
+        if table.sync.len() < table.sizes.len() {
             write_full_box(b, b"stss", 0, 0, |b| {
-                put_u32(b, sync.len() as u32);
-                for index in sync {
-                    put_u32(b, index);
+                put_u32(b, table.sync.len() as u32);
+                for index in &table.sync {
+                    put_u32(b, *index);
                 }
             });
         }
         write_full_box(b, b"stsc", 0, 0, |b| {
-            put_u32(b, 1);
-            put_u32(b, 1);
-            put_u32(b, 1);
-            put_u32(b, 1);
+            let mut runs: Vec<(u32, u32)> = Vec::new();
+            for (chunk, &(_, count)) in (1..).zip(&table.chunks) {
+                if runs.last().is_none_or(|run| run.1 != count) {
+                    runs.push((chunk, count));
+                }
+            }
+            put_u32(b, runs.len() as u32);
+            for (first_chunk, count) in runs {
+                put_u32(b, first_chunk);
+                put_u32(b, count);
+                put_u32(b, 1);
+            }
         });
         write_full_box(b, b"stsz", 0, 0, |b| {
             put_u32(b, 0);
-            put_u32(b, track.samples.len() as u32);
-            for sample in &track.samples {
-                put_u32(b, sample.data.len() as u32);
+            put_u32(b, table.sizes.len() as u32);
+            for size in &table.sizes {
+                put_u32(b, *size);
             }
         });
         write_full_box(b, b"co64", 0, 0, |b| {
-            put_u32(b, offsets.len() as u32);
-            for offset in offsets {
+            put_u32(b, table.chunks.len() as u32);
+            for (offset, _) in &table.chunks {
                 b.extend_from_slice(&offset.to_be_bytes());
             }
         });
@@ -867,7 +900,7 @@ mod tests {
         }
     }
 
-    fn test_tracks() -> Vec<Track> {
+    pub(super) fn test_tracks() -> Vec<Track> {
         vec![
             Track {
                 media: Media::Video {

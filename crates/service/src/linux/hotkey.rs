@@ -16,8 +16,8 @@ pub(super) fn parse(text: &str) -> Result<HotKey> {
 }
 
 pub struct Registration {
-    native: Option<(GlobalHotKeyManager, Option<HotKey>)>,
-    shots: Vec<(HotKey, Mode)>,
+    native: Option<GlobalHotKeyManager>,
+    keys: Vec<(HotKey, Event)>,
     worker: Option<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
     events: mpsc::Sender<Event>,
@@ -27,40 +27,42 @@ impl Registration {
     pub fn start(config: &protocol::Config, events: mpsc::Sender<Event>, modes: &[Mode]) -> Self {
         let mut registration = Self {
             native: None,
-            shots: Vec::new(),
+            keys: Vec::new(),
             worker: None,
             stop: Arc::new(AtomicBool::new(false)),
             events,
         };
         if !crate::target::wayland() {
-            let result = (|| -> Result<_> {
-                let manager = GlobalHotKeyManager::new()?;
-                let hotkey = if config.screenshots_only {
-                    None
-                } else {
-                    let key = parse(&config.hotkey)?;
-                    manager.register(key)?;
-                    Some(key)
-                };
-                for (mode, text) in protocol::SCREENSHOT_MODES
-                    .into_iter()
-                    .zip(&config.screenshot_hotkeys)
-                {
-                    if !modes.contains(&mode) {
-                        continue;
-                    }
-                    let key = parse(text)?;
-                    match manager.register(key) {
-                        Ok(()) => registration.shots.push((key, mode)),
-                        Err(error) => {
-                            crate::util::log(&format!("{mode:?} shortcut unavailable: {error}"))
+            match GlobalHotKeyManager::new() {
+                Ok(manager) => {
+                    let mut shortcuts = recorder_shortcuts(config);
+                    shortcuts.extend(
+                        protocol::SCREENSHOT_MODES
+                            .into_iter()
+                            .zip(&config.screenshot_hotkeys)
+                            .filter(|(mode, _)| modes.contains(mode))
+                            .map(|(mode, key)| Shortcut {
+                                id: String::new(),
+                                description: format!("{mode:?} screenshot"),
+                                key: key.clone(),
+                                event: Event::Screenshot(mode),
+                            }),
+                    );
+                    for shortcut in shortcuts {
+                        let registered = parse(&shortcut.key)
+                            .and_then(|key| Ok(manager.register(key).map(|()| key)?));
+                        match registered {
+                            Ok(key) => registration.keys.push((key, shortcut.event)),
+                            Err(error) => {
+                                let _ = registration.events.send(Event::Error(format!(
+                                    "shortcut {} unavailable: {}: {error:#}",
+                                    shortcut.key, shortcut.description
+                                )));
+                            }
                         }
                     }
+                    registration.native = Some(manager);
                 }
-                Ok((manager, hotkey))
-            })();
-            match result {
-                Ok(native) => registration.native = Some(native),
                 Err(error) => {
                     let _ = registration.events.send(Event::Error(format!(
                         "global hotkey unavailable: {error:#}"
@@ -68,19 +70,21 @@ impl Registration {
                 }
             }
         } else {
-            let (text, events, stop) = (
-                (!config.screenshots_only).then(|| config.hotkey.clone()),
-                registration.events.clone(),
-                registration.stop.clone(),
-            );
-            let region = modes
-                .contains(&Mode::Region)
-                .then(|| config.screenshot_hotkeys[0].clone());
+            let (events, stop) = (registration.events.clone(), registration.stop.clone());
+            let mut shortcuts = recorder_shortcuts(config);
+            if modes.contains(&Mode::Region) {
+                shortcuts.push(Shortcut {
+                    id: "region".into(),
+                    description: "Capture screenshot".into(),
+                    key: config.screenshot_hotkeys[0].clone(),
+                    event: Event::Screenshot(Mode::Region),
+                });
+            }
             let worker = thread::Builder::new()
                 .name("global-shortcut".into())
                 .spawn(move || {
                     let result = futures_lite::future::block_on(futures_lite::future::race(
-                        portal(text.as_deref(), region.as_deref(), &events),
+                        portal(&shortcuts, &events),
                         async {
                             while !stop.load(Ordering::Relaxed) {
                                 async_io::Timer::after(Duration::from_millis(100)).await;
@@ -111,14 +115,8 @@ impl Registration {
             if event.state != HotKeyState::Pressed {
                 continue;
             }
-            if let Some((_, mode)) = self.shots.iter().find(|(key, _)| key.id() == event.id) {
-                let _ = self.events.send(Event::Screenshot(*mode));
-            } else if self
-                .native
-                .as_ref()
-                .is_some_and(|(_, key)| key.is_some_and(|k| k.id() == event.id))
-            {
-                let _ = self.events.send(Event::Save);
+            if let Some((_, event)) = self.keys.iter().find(|(key, _)| key.id() == event.id) {
+                let _ = self.events.send(event.clone());
             }
         }
     }
@@ -127,15 +125,10 @@ impl Registration {
 impl Drop for Registration {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some((manager, Some(hotkey))) = &self.native
-            && let Err(error) = manager.unregister(*hotkey)
-        {
-            crate::util::log(&format!("unregistering hotkey: {error}"));
-        }
-        if let Some((manager, _)) = &self.native {
-            for (key, _) in &self.shots {
+        if let Some(manager) = &self.native {
+            for (key, _) in &self.keys {
                 if let Err(error) = manager.unregister(*key) {
-                    crate::util::log(&format!("unregistering screenshot shortcut: {error}"));
+                    crate::util::log(&format!("unregistering shortcut: {error}"));
                 }
             }
         }
@@ -167,39 +160,71 @@ fn trigger(text: &str) -> Result<String> {
         .join("+"))
 }
 
-async fn portal(
-    text: Option<&str>,
-    region: Option<&str>,
-    events: &mpsc::Sender<Event>,
-) -> Result<()> {
+struct Shortcut {
+    /// Desktops remember the keys chosen for each portal shortcut by this.
+    id: String,
+    description: String,
+    key: String,
+    event: Event,
+}
+
+fn recorder_shortcuts(config: &protocol::Config) -> Vec<Shortcut> {
+    if config.screenshots_only {
+        return Vec::new();
+    }
+    let mut shortcuts = vec![Shortcut {
+        id: "save-clip".into(),
+        description: "Save replay clip".into(),
+        key: config.hotkey.clone(),
+        event: Event::Save(None),
+    }];
+    for (number, extra) in (1..).zip(&config.save_shortcuts) {
+        shortcuts.push(Shortcut {
+            id: format!("save-clip-{number}"),
+            description: extra.seconds.map_or_else(
+                || "Save replay clip".into(),
+                |seconds| format!("Save the last {seconds} seconds"),
+            ),
+            key: extra.hotkey.clone(),
+            event: Event::Save(extra.seconds),
+        });
+    }
+    if let Some(key) = &config.record_hotkey {
+        shortcuts.push(Shortcut {
+            id: "record".into(),
+            description: "Start or stop recording to a file".into(),
+            key: key.clone(),
+            event: Event::Record,
+        });
+    }
+    shortcuts
+}
+
+async fn portal(shortcuts: &[Shortcut], events: &mpsc::Sender<Event>) -> Result<()> {
     let portal = GlobalShortcuts::new().await?;
     let session = Session(portal.create_session().await?);
     let session_path = serde_json::to_value(&session.0)?;
-    let mut shortcuts = Vec::new();
-    if let Some(key) = text {
-        shortcuts.push(
-            NewShortcut::new("save-clip", "Save replay clip")
-                .preferred_trigger(trigger(key)?.as_str()),
-        );
-    }
-    if let Some(key) = region {
-        shortcuts.push(
-            NewShortcut::new("region", "Capture screenshot")
-                .preferred_trigger(trigger(key)?.as_str()),
-        );
-    }
+    let bindings = shortcuts
+        .iter()
+        .map(|shortcut| {
+            Ok(
+                NewShortcut::new(shortcut.id.as_str(), shortcut.description.as_str())
+                    .preferred_trigger(trigger(&shortcut.key)?.as_str()),
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut activated = portal.receive_activated().await?;
     portal
-        .bind_shortcuts(&session.0, &shortcuts, None)
+        .bind_shortcuts(&session.0, &bindings, None)
         .await?
         .response()?;
     while let Some(event) = activated.next().await {
-        if Some(event.session_handle().as_str()) == session_path.as_str() {
-            match event.shortcut_id() {
-                "save-clip" if text.is_some() => events.send(Event::Save)?,
-                "region" if region.is_some() => events.send(Event::Screenshot(Mode::Region))?,
-                _ => {}
-            }
+        if Some(event.session_handle().as_str()) == session_path.as_str()
+            && let Some(shortcut) = shortcuts
+                .iter()
+                .find(|shortcut| shortcut.id == event.shortcut_id())
+        {
+            events.send(shortcut.event.clone())?;
         }
     }
     Ok(())
@@ -212,5 +237,32 @@ impl Drop for Session {
         if let Err(error) = futures_lite::future::block_on(self.0.close()) {
             crate::util::log(&format!("closing global shortcut session: {error}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protocol::{Config, SaveShortcut};
+
+    #[test]
+    fn every_recorder_shortcut_has_its_own_id_and_length() {
+        let mut config = Config {
+            record_hotkey: Some("Alt+F7".into()),
+            save_shortcuts: [Some(30), None]
+                .map(|seconds| SaveShortcut {
+                    hotkey: "Alt+F8".into(),
+                    seconds,
+                })
+                .into(),
+            ..Config::default()
+        };
+        let shortcuts = recorder_shortcuts(&config);
+        let ids: Vec<_> = shortcuts.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["save-clip", "save-clip-1", "save-clip-2", "record"]);
+        assert!(matches!(shortcuts[1].event, Event::Save(Some(30))));
+        assert!(matches!(shortcuts[3].event, Event::Record));
+        config.screenshots_only = true;
+        assert!(recorder_shortcuts(&config).is_empty());
     }
 }
