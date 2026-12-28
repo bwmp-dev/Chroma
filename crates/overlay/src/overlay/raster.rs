@@ -1,11 +1,20 @@
 use crate::selection::{Mark, Point, Rect, Tool};
 use ab_glyph::{Font, FontRef, ScaleFont, point};
 
+pub const ACCENT: u32 = 0x66f2cb;
+pub const PANEL: u32 = 0x192021;
+pub const STEP_RADIUS: f32 = 15.;
+
 pub struct Canvas<'a> {
     pub pixels: &'a mut [u32],
     pub bounds: Rect,
     pub clip: Rect,
     pub font: &'a FontRef<'static>,
+}
+
+pub fn dim(color: u32) -> u32 {
+    let channel = |shift: u32| ((((color >> shift) & 255) * 55 + 50) / 100) << shift;
+    channel(0) | channel(8) | channel(16)
 }
 
 fn mix(base: u32, ink: u32, alpha: u32) -> u32 {
@@ -123,14 +132,191 @@ impl Canvas<'_> {
         }
     }
 
-    pub fn mark(&mut self, mark: &Mark, draft: bool) {
+    /// A line with round ends. Unlike `line`, it paints each pixel once, so its edges stay smooth.
+    fn segment(&mut self, from: (f32, f32), to: (f32, f32), width: f32, color: u32) {
+        let steep = (to.1 - from.1).abs() > (to.0 - from.0).abs();
+        let turn = |(x, y): (f32, f32)| if steep { (y, x) } else { (x, y) };
+        let (mut a, mut b) = (turn(from), turn(to));
+        if a.0 > b.0 {
+            std::mem::swap(&mut a, &mut b);
+        }
+        let (du, dv) = (b.0 - a.0, b.1 - a.1);
+        let length = (du * du + dv * dv).max(f32::MIN_POSITIVE);
+        let radius = width * 0.5;
+        // At 45 degrees, the line is wider across than its width.
+        let reach = radius * std::f32::consts::SQRT_2 + 1.;
+        for u in (a.0 - reach).floor() as i32..=(b.0 + reach).ceil() as i32 {
+            let along = (u as f32).clamp(a.0, b.0) - a.0;
+            let center = a.1 + if du > 0. { dv / du * along } else { 0. };
+            for v in (center - reach).floor() as i32..=(center + reach).ceil() as i32 {
+                let (pu, pv) = (u as f32 - a.0, v as f32 - a.1);
+                let t = ((pu * du + pv * dv) / length).clamp(0., 1.);
+                let distance = (pu - du * t).hypot(pv - dv * t);
+                let (x, y) = if steep { (v, u) } else { (u, v) };
+                self.cover(x, y, color, radius + 0.5 - distance);
+            }
+        }
+    }
+
+    fn cover(&mut self, x: i32, y: i32, color: u32, coverage: f32) {
+        let alpha = (coverage.clamp(0., 1.) * 255.).round() as u32;
+        if alpha > 0 {
+            self.dot(x, y, color, alpha);
+        }
+    }
+
+    /// An ellipse that touches the sides of a rectangle, with its outline inside.
+    fn ellipse(&mut self, area: Rect, thickness: f32, color: u32) {
+        let (width, height) = (area.width() as f32, area.height() as f32);
+        let center = (area.left as f32 + width / 2., area.top as f32 + height / 2.);
+        // An outline this close to its other side leaves nothing open inside.
+        let filled = width.min(height) <= thickness * 2.;
+        let half = if filled { 0. } else { thickness / 2. };
+        let (rx, ry) = (width / 2. - half, height / 2. - half);
+        let hole = if filled {
+            0.
+        } else {
+            (1. - (half + 1.) / rx.min(ry)).max(0.)
+        };
+        let Some(visible) = area.intersection(self.clip) else {
+            return;
+        };
+        for y in visible.top..visible.bottom {
+            let dy = y as f32 + 0.5 - center.1;
+            let open = rx * (hole * hole - (dy / ry).powi(2)).max(0.).sqrt();
+            let mut x = visible.left;
+            while x < visible.right {
+                let dx = x as f32 + 0.5 - center.0;
+                if dx.abs() < open {
+                    x = ((center.0 + open) as u32).max(x + 1);
+                    continue;
+                }
+                let k = (dx / rx).hypot(dy / ry);
+                let slope = (dx / (rx * rx)).hypot(dy / (ry * ry));
+                let distance = if slope > 0. {
+                    k * (k - 1.) / slope
+                } else {
+                    -rx.min(ry)
+                };
+                let distance = if filled { distance } else { distance.abs() };
+                self.cover(x as i32, y as i32, color, half + 0.5 - distance);
+                x += 1;
+            }
+        }
+    }
+
+    fn step(&mut self, center: (f32, f32), scale: f32, color: u32, number: usize) {
+        let [_, r, g, b] = color.to_be_bytes().map(u32::from);
+        let ink = if r * 299 + g * 587 + b * 114 > 117_000 {
+            0x101418
+        } else {
+            0xffffff
+        };
+        let radius = STEP_RADIUS * scale;
+        // The ring keeps the circle visible on a background of its own color.
+        self.segment(center, center, radius * 2., ink);
+        self.segment(center, center, (radius - 1.5 * scale) * 2., color);
+
+        let text = number.to_string();
+        let size = scale
+            * if text.len() < 2 {
+                24.
+            } else {
+                34. / text.len() as f32 + 3.
+            };
+        let font = self.font.as_scaled(size);
+        let mut pen = 0.;
+        let mut glyphs = Vec::new();
+        for ch in text.chars() {
+            let mut glyph = font.scaled_glyph(ch);
+            glyph.position = point(pen, 0.);
+            pen += font.h_advance(glyph.id);
+            glyphs.push(glyph);
+        }
+        let digit = font
+            .outline_glyph(font.scaled_glyph('0'))
+            .expect("digits have outlines")
+            .px_bounds();
+        // The font is thin, so each digit is drawn twice, slightly apart.
+        for shift in [-0.4, 0.4] {
+            for glyph in &glyphs {
+                let mut glyph = glyph.clone();
+                glyph.position.x += center.0 + 0.5 - pen / 2. + shift * scale;
+                glyph.position.y = center.1 + 0.5 - (digit.min.y + digit.max.y) / 2.;
+                let shape = font.outline_glyph(glyph).expect("digits have outlines");
+                let origin = shape.px_bounds().min;
+                shape.draw(|dx, dy, coverage| {
+                    let (x, y) = (origin.x as i32 + dx as i32, origin.y as i32 + dy as i32);
+                    self.cover(x, y, ink, coverage);
+                });
+            }
+        }
+    }
+
+    /// Squares on the corners and sides of an area that can be dragged.
+    pub fn grips(&mut self, region: Rect, scale: f32) {
+        let t = scale.round().max(1.) as u32;
+        let radius = (4. * scale).round() as u32;
+        for x in [region.left, region.left + region.width() / 2, region.right] {
+            for y in [region.top, region.top + region.height() / 2, region.bottom] {
+                if x != region.left && x != region.right && y != region.top && y != region.bottom {
+                    continue;
+                }
+                let grip = Rect::at(
+                    x.saturating_sub(radius),
+                    y.saturating_sub(radius),
+                    radius * 2,
+                    radius * 2,
+                );
+                self.fill(grip, ACCENT);
+                self.outline(grip, t, PANEL);
+            }
+        }
+    }
+
+    /// Darkens what a crop leaves out, and frames the rest.
+    pub fn crop(&mut self, region: Rect, scale: f32) {
+        let bounds = self.bounds;
+        for y in bounds.top..bounds.bottom {
+            for x in bounds.left..bounds.right {
+                if !region.contains(Point { x, y }) {
+                    let index = self.index(x, y);
+                    self.pixels[index] = dim(self.pixels[index]);
+                }
+            }
+        }
+        let t = scale.round().max(1.) as u32;
+        let frame = Rect {
+            left: region.left.saturating_sub(t),
+            top: region.top.saturating_sub(t),
+            right: region.right + t,
+            bottom: region.bottom + t,
+        };
+        self.outline(frame, t, ACCENT);
+        self.grips(region, scale);
+    }
+
+    /// Draws marks in order, then the one still being made. Steps are numbered by that order.
+    pub fn marks(&mut self, marks: &[Mark], draft: Option<&Mark>) {
+        let mut number = 0;
+        for (mark, draft) in marks
+            .iter()
+            .map(|mark| (mark, false))
+            .chain(draft.map(|mark| (mark, true)))
+        {
+            number += usize::from(mark.tool == Tool::Step);
+            self.mark(mark, draft, number);
+        }
+    }
+
+    fn mark(&mut self, mark: &Mark, draft: bool, number: usize) {
         let start = mark.start;
         let end = mark.end;
         let color = mark.color;
         let scale = mark.scale;
         let xy = |p: Point| (p.x as f32, p.y as f32);
         match mark.tool {
-            Tool::Move => unreachable!("moving a selection never draws a mark"),
+            Tool::Move | Tool::Crop => unreachable!("these tools never draw a mark"),
             Tool::Pen => {
                 let mut last = start;
                 for &p in &mark.path {
@@ -139,6 +325,13 @@ impl Canvas<'_> {
                 }
                 if mark.path.is_empty() {
                     self.line(xy(start), xy(start), 3.5 * scale, color);
+                }
+            }
+            Tool::Line => self.segment(xy(start), xy(end), 3.5 * scale, color),
+            Tool::Step => self.step(xy(start), scale, color, number),
+            Tool::Ellipse => {
+                if let Some(area) = Rect::between(start, end) {
+                    self.ellipse(area, (3. * scale).round().max(1.), color);
                 }
             }
             Tool::Arrow => {

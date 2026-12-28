@@ -232,6 +232,10 @@ mod tests {
         for (key, modifiers, expected) in [
             (VirtualKey::P, NONE, Command::Tool(Tool::Pen)),
             (VirtualKey::B, NONE, Command::Tool(Tool::Redact)),
+            (VirtualKey::L, NONE, Command::Tool(Tool::Line)),
+            (VirtualKey::E, NONE, Command::Tool(Tool::Ellipse)),
+            (VirtualKey::N, NONE, Command::Tool(Tool::Step)),
+            (VirtualKey::X, NONE, Command::Tool(Tool::Crop)),
             (VirtualKey::Z, CONTROL, Command::Undo),
             (VirtualKey::Z, control_shift, Command::Redo),
             (VirtualKey::Y, CONTROL, Command::Redo),

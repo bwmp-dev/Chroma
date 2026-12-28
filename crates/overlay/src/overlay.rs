@@ -384,10 +384,13 @@ impl Overlay {
             Key::Named(NamedKey::Backspace) | Key::Character("z" | "Z") => Button::Undo,
             Key::Character("v" | "V") => Button::Tool(Tool::Move),
             Key::Character("p" | "P") => Button::Tool(Tool::Pen),
+            Key::Character("l" | "L") => Button::Tool(Tool::Line),
             Key::Character("a" | "A") => Button::Tool(Tool::Arrow),
             Key::Character("r" | "R") => Button::Tool(Tool::Box),
+            Key::Character("e" | "E") => Button::Tool(Tool::Ellipse),
             Key::Character("h" | "H") => Button::Tool(Tool::Highlight),
             Key::Character("t" | "T") => Button::Tool(Tool::Text),
+            Key::Character("n" | "N") => Button::Tool(Tool::Step),
             Key::Character("b" | "B") => Button::Tool(Tool::Redact),
             Key::Named(NamedKey::Tab) => {
                 self.flip_toolbar = !self.flip_toolbar;

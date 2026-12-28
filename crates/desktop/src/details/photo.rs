@@ -87,11 +87,15 @@ fn icon(tool: Tool) -> IconName {
     match tool {
         Tool::Move => IconName::Move,
         Tool::Pen => IconName::Pencil,
+        Tool::Line => IconName::Slash,
         Tool::Arrow => IconName::ArrowUpRight,
         Tool::Box => IconName::Square,
+        Tool::Ellipse => IconName::Circle,
         Tool::Highlight => IconName::Highlighter,
         Tool::Text => IconName::Type,
+        Tool::Step => IconName::ListOrdered,
         Tool::Redact => IconName::EyeOff,
+        Tool::Crop => IconName::Crop,
     }
 }
 
@@ -112,7 +116,7 @@ impl ClipDetails {
             this.update(cx, |this, cx| match result {
                 Ok(mut editor) => {
                     if this.photo.editing {
-                        editor.selection.tool = Tool::Pen;
+                        editor.set_tool(Tool::Pen);
                     }
                     this.photo.editor = Some(editor);
                     this.redraw_photo(cx);
@@ -276,7 +280,7 @@ impl ClipDetails {
                 }
             }
         } else if let Some((tool, _, _)) = TOOLS.iter().find(|(_, _, k)| *k == key) {
-            editor.selection.tool = *tool
+            editor.set_tool(*tool)
         } else {
             return false;
         }
@@ -376,8 +380,7 @@ impl ClipDetails {
                             .accessibility_label(label)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(editor) = &mut this.photo.editor {
-                                    editor.selection.commit_text();
-                                    editor.selection.tool = tool;
+                                    editor.set_tool(tool);
                                 }
                                 this.redraw_photo(cx)
                             }))

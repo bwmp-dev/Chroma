@@ -35,11 +35,15 @@ fn glyph(tool: Tool) -> &'static str {
     match tool {
         Tool::Move => "\u{E7C2}",
         Tool::Pen => "\u{E76D}",
+        Tool::Line => "\u{F7AF}",
         Tool::Arrow => "\u{E8AD}",
         Tool::Box => "\u{E739}",
+        Tool::Ellipse => "\u{EA3A}",
         Tool::Highlight => "\u{E7E6}",
         Tool::Text => "\u{E8D2}",
+        Tool::Step => "\u{F146}",
         Tool::Redact => "\u{ED1A}",
+        Tool::Crop => "\u{E7A8}",
     }
 }
 
@@ -72,7 +76,7 @@ pub struct Drawing {
 
 impl Drawing {
     pub fn new(mut editor: Editor) -> Self {
-        editor.selection.tool = Tool::Pen;
+        editor.set_tool(Tool::Pen);
         Self {
             image: Rc::new(editor.preview().into()),
             editor,
@@ -90,9 +94,9 @@ impl Drawing {
             Change::Release if editor.dragging() => editor.release(),
             Change::Drag(_) | Change::Release => return false,
             Change::Tool(tool) => {
-                editor.selection.commit_text();
-                editor.selection.tool = tool;
-                return false;
+                let view = editor.view();
+                editor.set_tool(tool);
+                return editor.view() != view && !std::mem::replace(&mut self.stale, true);
             }
             Change::Color(index) => {
                 editor.selection.color = index;
@@ -146,11 +150,18 @@ impl Drawing {
 
     /// The part of the page to draw on.
     pub fn canvas(&self, is_enabled: bool, context: &ViewContext<Shell>) -> View {
-        let typing = self.editor.selection.typing.as_ref();
+        let view = self.editor.view();
+        let typing = self.editor.selection.typing.as_ref().map(|mark| {
+            let start = Point {
+                x: mark.start.x - view.left,
+                y: mark.start.y - view.top,
+            };
+            (start, mark.text.clone())
+        });
         View::component::<Canvas>(CanvasInput {
             size: self.editor.size(),
             is_enabled,
-            typing: typing.map(|mark| (mark.start, mark.text.clone())),
+            typing,
             on_change: context.callback(|change| Message::Details(Event::Mark(change))),
         })
     }
@@ -177,7 +188,7 @@ impl Drawing {
             .children(colors.collect::<Vec<_>>());
         let color = Button::new()
             .automation_name(format!("Color: {}", COLOR_NAMES[selection.color]))
-            .content(swatch(selection.color))
+            .content(compact(swatch(selection.color)))
             .is_enabled(is_enabled)
             .tooltip("Color")
             .flyout_with(Flyout::rich(colors));
@@ -185,7 +196,7 @@ impl Drawing {
             Button::new()
                 .style(ButtonStyle::Subtle)
                 .automation_name(name)
-                .content(FontIcon::new().glyph(glyph).font_size(16.0))
+                .content(compact(FontIcon::new().glyph(glyph).font_size(16.0)))
                 .is_enabled(can && is_enabled)
                 .on_click(context.callback(move |()| Message::Details(Event::Mark(change.clone()))))
                 .tooltip(format!("{name} ({key})"))
@@ -198,7 +209,7 @@ impl Drawing {
         parts.push(button("Redo", "Ctrl+Y", REDO_GLYPH, can_redo, Change::Redo));
         StackPanel::new()
             .orientation(Orientation::Horizontal)
-            .spacing(4.0)
+            .spacing(2.0)
             .children(parts)
             .into()
     }
@@ -216,10 +227,18 @@ fn toggle(
         .automation_name(name)
         .is_checked(is_checked)
         .is_enabled(is_enabled)
-        .content(content)
+        .content(compact(content))
         .on_is_checked_changed(
             context.callback(move |_: Option<bool>| Message::Details(Event::Mark(change.clone()))),
         )
+}
+
+/// Takes up part of a button's padding, so that every tool fits in the smallest window. A toggle
+/// button's own padding can't be set.
+fn compact(content: impl Into<View>) -> Border {
+    Border::new()
+        .margin(Thickness::new(-4.0, 0.0, -4.0, 0.0))
+        .content(content)
 }
 
 fn swatch(color: usize) -> Border {
@@ -576,7 +595,7 @@ impl From<RgbaImage> for Bgra {
 
 #[cfg(test)]
 mod tests {
-    use image::Rgba;
+    use image::{Rgba, imageops};
 
     use super::*;
 
@@ -585,7 +604,7 @@ mod tests {
     }
 
     fn screenshot() -> RgbaImage {
-        RgbaImage::from_fn(1600, 1000, |x, y| Rgba([x as u8, y as u8, 80, 200]))
+        RgbaImage::from_fn(2600, 1000, |x, y| Rgba([x as u8, y as u8, 80, 200]))
     }
 
     #[test]
@@ -635,11 +654,14 @@ mod tests {
     #[test]
     fn a_saved_copy_has_the_same_pixels_as_the_current_app() {
         let mut current = Editor::new(screenshot());
+        let mut whole = RgbaImage::default();
         for (index, (tool, ..)) in TOOLS.into_iter().enumerate().skip(1) {
             let x = 40 + 200 * index as u32;
             current.selection.color = index % COLORS.len();
-            current.selection.commit_text();
-            current.selection.tool = tool;
+            current.set_tool(tool);
+            if tool == Tool::Crop {
+                whole = current.render()();
+            }
             current.press(at(x, 100), 2.0);
             for step in 1..4 {
                 current.motion(at(x + 40 * step, 100 + 90 * step));
@@ -664,8 +686,36 @@ mod tests {
         let saved = decode_photo(&copy).unwrap();
         assert!(saved == current.render()());
         assert!(saved != screenshot());
-        let redacted = 40 + 200 * 6 + 60;
-        assert_eq!(saved.get_pixel(redacted, 200).0, [0, 0, 0, 255]);
+        assert_eq!(saved.dimensions(), (120, 270));
+        assert_eq!(
+            saved,
+            imageops::crop_imm(&whole, 2040, 100, 120, 270).to_image()
+        );
+        let redact = TOOLS.iter().position(|(tool, ..)| *tool == Tool::Redact);
+        let redacted = 40 + 200 * redact.unwrap() as u32 + 60;
+        assert_eq!(whole.get_pixel(redacted, 200).0, [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn a_crop_changes_the_picture_only_when_its_tool_changes() {
+        let mut drawing = Drawing::new(Editor::new(screenshot()));
+        assert!(!drawing.apply(Change::Tool(Tool::Crop)));
+        assert!(drawing.apply(Change::Press(at(100, 100), 2.0)));
+        drawing.apply(Change::Drag(at(400, 300)));
+        drawing.apply(Change::Release);
+        assert!(drawing.is_unsaved());
+        drawing.redraw();
+        assert_eq!(drawing.image.width, 1280);
+        assert!(drawing.apply(Change::Tool(Tool::Pen)));
+        drawing.redraw();
+        assert_eq!((drawing.image.width, drawing.image.height), (300, 200));
+        assert!(!drawing.apply(Change::Tool(Tool::Box)));
+
+        let Picture::Marked(render) = drawing.picture() else {
+            panic!("a crop is drawn");
+        };
+        let expected = imageops::crop_imm(&screenshot(), 100, 100, 300, 200).to_image();
+        assert!(render() == expected);
     }
 
     #[test]
