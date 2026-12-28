@@ -1,14 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
-mod clips;
 mod details;
 mod hover;
 #[cfg_attr(target_os = "linux", path = "platform/meter.rs")]
 mod meter;
-#[cfg_attr(windows, path = "platform/windows.rs")]
-#[cfg_attr(target_os = "linux", path = "platform/linux.rs")]
-mod platform;
 mod preview;
 mod settings;
 #[cfg(windows)]
@@ -21,6 +17,7 @@ use gpui::{
     WindowOptions, px, rgb, size,
 };
 use gpui_component::{Root, Theme, ThemeMode};
+use library::{clips, platform};
 
 use crate::app::{
     APP_CONTEXT, ChromaApp, CopySelected, DeleteSelected, FocusSearch, GoBack, LIBRARY_CONTEXT,

@@ -222,7 +222,10 @@ mod tests {
             register(&dir.join(name)).unwrap();
         }
         fs::write(dir.join("changed.mp4"), b"replacement personal media").unwrap();
-        protocol::save_favorites(&dir, &["FAVORITE.MP4".to_owned()].into()).unwrap();
+        protocol::update_favorites(&dir, |favorites| {
+            favorites.insert("FAVORITE.MP4".into());
+        })
+        .unwrap();
         let backup = protocol::muted_audio_path(&dir.join("owned.mp4"));
         fs::create_dir(backup.parent().unwrap()).unwrap();
         fs::write(&backup, b"preserved original audio").unwrap();

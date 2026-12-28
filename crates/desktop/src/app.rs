@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -23,9 +22,11 @@ use gpui_component::{
     tooltip::Tooltip,
     v_flex,
 };
-use protocol::{Config, Mode, Request, Response, Screenshot, SourceChoice, Status, WindowTarget};
+use library::browse::{self, Direction, Filter, Group, Library};
+use library::recorder::{self, RecorderState, query_status};
+use protocol::{Config, Mode, Request, Response, SourceChoice, Status, WindowTarget};
 
-use crate::clips::{self, Clip, day_label, format_duration};
+use crate::clips::{self, Clip, format_duration};
 use crate::details::{ClipDetails, DetailsEvent};
 use crate::hover::HoverPreview;
 use crate::preview::{THUMBNAIL_WIDTH, to_image};
@@ -58,30 +59,6 @@ const LIBRARY_INTERVAL: Duration = Duration::from_secs(2);
 const CARD_MIN_WIDTH: f32 = 200.;
 const GRID_GAP: f32 = 16.;
 const GRID_PADDING: f32 = 28.;
-
-enum RecorderState {
-    Connecting,
-    Running(Box<Status>),
-    NotRunning,
-    Unreachable(String),
-}
-
-/// Which clips the grid shows, besides the search.
-#[derive(Clone, PartialEq, Eq)]
-enum Filter {
-    All,
-    Clips,
-    Screenshots,
-    Favorites,
-    Game(String),
-}
-
-enum Library {
-    Loading,
-    Ready(Vec<Clip>),
-    MissingFolder,
-    Failed(String),
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -298,22 +275,18 @@ impl ChromaApp {
         self.scanning = true;
         cx.spawn(async move |this, cx| {
             let scan_dir = dir.clone();
-            let (result, favorites) = cx
-                .background_spawn(async move {
-                    // An unreadable favorites file shows as no favorites; cleanup reports it.
-                    let favorites = protocol::load_favorites(&scan_dir).unwrap_or_default();
-                    (clips::scan(&scan_dir), favorites)
-                })
+            let (library, favorites) = cx
+                .background_spawn(async move { browse::load(&scan_dir) })
                 .await;
             this.update(cx, |app, cx| {
                 app.set_favorites(favorites, cx);
-                app.apply_scan(&dir, result, cx)
+                app.apply_scan(&dir, library, cx)
             })
         })
         .detach();
     }
 
-    fn apply_scan(&mut self, dir: &Path, result: io::Result<Vec<Clip>>, cx: &mut Context<Self>) {
+    fn apply_scan(&mut self, dir: &Path, library: Library, cx: &mut Context<Self>) {
         self.scanning = false;
         let current_dir = self
             .config
@@ -323,18 +296,10 @@ impl ChromaApp {
             self.refresh_library(cx);
             return;
         }
-        self.library = match result {
-            Ok(clips) => {
-                if let Library::Ready(existing) = &self.library
-                    && *existing == clips
-                {
-                    return;
-                }
-                Library::Ready(clips)
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Library::MissingFolder,
-            Err(e) => Library::Failed(e.to_string()),
-        };
+        if matches!(library, Library::Ready(_)) && self.library == library {
+            return;
+        }
+        self.library = library;
         self.prune_thumbnails();
         self.sync_details(cx);
         self.load_next_thumbnail(cx);
@@ -351,8 +316,7 @@ impl ChromaApp {
     }
 
     fn is_favorite(&self, path: &Path) -> bool {
-        path.file_name()
-            .is_some_and(|name| self.favorites.contains(name.to_string_lossy().as_ref()))
+        browse::is_favorite(&self.favorites, path)
     }
 
     fn toggle_favorite(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -494,22 +458,11 @@ impl ChromaApp {
         };
         self.loading_thumbnail = true;
         cx.spawn(async move |this, cx| {
-            let path = clip.path.clone();
-            let photo = clip.screenshot();
+            let source = clip.clone();
             let (image, duration) = cx
                 .background_spawn(async move {
-                    if photo {
-                        return (
-                            crate::details::photo::thumbnail(&path, THUMBNAIL_WIDTH).ok(),
-                            None,
-                        );
-                    }
-                    (
-                        media::frame::frame_at(&path, 0.0, THUMBNAIL_WIDTH)
-                            .ok()
-                            .map(to_image),
-                        media::trim::probe(&path).ok().map(|info| info.duration),
-                    )
+                    let thumbnail = library::thumbnail::load(&source, THUMBNAIL_WIDTH);
+                    (thumbnail.frame.map(to_image), thumbnail.duration)
                 })
                 .await;
             this.update(cx, |app, cx| {
@@ -585,51 +538,38 @@ impl ChromaApp {
         self.search.read(cx).value().to_string()
     }
 
-    /// Clips matching the search, grouped by day, newest first.
-    fn groups(&self, cx: &Context<Self>) -> Vec<(String, Vec<Clip>)> {
+    /// Clips matching the filter and search, grouped by day, newest first.
+    fn groups(&self, cx: &Context<Self>) -> Vec<Group> {
         let Library::Ready(clips) = &self.library else {
             return Vec::new();
         };
-        let query = self.query(cx);
-        let today = Local::now().date_naive();
-        let mut groups: Vec<(chrono::NaiveDate, Vec<Clip>)> = Vec::new();
-        let wanted = |clip: &Clip| match &self.filter {
-            Filter::All => true,
-            Filter::Clips => !clip.screenshot(),
-            Filter::Screenshots => clip.screenshot(),
-            Filter::Favorites => self.is_favorite(&clip.path),
-            Filter::Game(game) => clip.game().as_deref() == Some(game.as_str()),
-        };
-        for clip in clips.iter().filter(|c| c.matches(&query) && wanted(c)) {
-            let day = clip.day();
-            match groups.last_mut() {
-                Some((last, members)) if *last == day => members.push(clip.clone()),
-                _ => groups.push((day, vec![clip.clone()])),
-            }
-        }
-        groups
-            .into_iter()
-            .map(|(day, members)| (day_label(day, today), members))
-            .collect()
+        browse::groups(
+            clips,
+            &self.query(cx),
+            &self.filter,
+            &self.favorites,
+            Local::now().date_naive(),
+        )
     }
 
     fn move_selection(&mut self, direction: Direction, cx: &mut Context<Self>) {
         let groups = self.groups(cx);
-        let lengths: Vec<usize> = groups.iter().map(|(_, g)| g.len()).collect();
+        let lengths: Vec<usize> = groups.iter().map(|g| g.clips.len()).collect();
         let position = self.selected.as_ref().and_then(|selected| {
-            groups.iter().enumerate().find_map(|(g, (_, members))| {
-                members
+            groups.iter().enumerate().find_map(|(g, group)| {
+                group
+                    .clips
                     .iter()
                     .position(|c| &c.path == selected)
                     .map(|i| (g, i))
             })
         });
         let target = match position {
-            Some(position) => step(&lengths, position, self.grid_columns, direction),
+            Some(position) => browse::step(&lengths, position, self.grid_columns, direction),
             None => (!lengths.is_empty()).then_some((0, 0)),
         };
         if let Some((g, i)) = target {
-            self.select(Some(groups[g].1[i].path.clone()), cx);
+            self.select(Some(groups[g].clips[i].path.clone()), cx);
         }
     }
 
@@ -653,42 +593,28 @@ impl ChromaApp {
             .tooltip("Take screenshot")
             .dropdown_caret(true)
             .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |mut menu, _, _| {
-                for (name, mode, save) in [
-                    ("Capture region", Mode::Region, false),
-                    ("Select window or control", Mode::Controls, false),
-                    ("Capture active window", Mode::Active, false),
-                    ("Save screenshot as PNG…", Mode::Region, true),
-                ] {
-                    if modes.contains(&mode) {
-                        menu =
-                            menu.item(PopupMenuItem::new(name).on_click(move |_, window, cx| {
-                                window
-                                    .spawn(cx, async move |cx| {
-                                        // Wait for the popup to disappear before freezing the desktop.
-                                        cx.background_executor()
-                                            .timer(Duration::from_millis(150))
-                                            .await;
-                                        let result = cx
-                                            .background_spawn(async move {
-                                                protocol::send(&Request::Screenshot(Screenshot {
-                                                    mode,
-                                                    save,
-                                                }))
-                                            })
-                                            .await;
-                                        let error = match result {
-                                            Ok(Response::ScreenshotStarted) => return,
-                                            Ok(Response::Error(reason)) => reason,
-                                            Ok(_) => "Unexpected screenshot response".to_owned(),
-                                            Err(error) => error.to_string(),
-                                        };
+                for capture in recorder::captures(&modes) {
+                    menu = menu.item(PopupMenuItem::new(capture.label).on_click(
+                        move |_, window, cx| {
+                            window
+                                .spawn(cx, async move |cx| {
+                                    cx.background_executor()
+                                        .timer(recorder::MENU_CLOSE_DELAY)
+                                        .await;
+                                    let result = cx
+                                        .background_spawn(async move {
+                                            recorder::take_screenshot(capture)
+                                        })
+                                        .await;
+                                    if let Err(error) = result {
                                         let _ = cx.update(|window, cx| {
                                             window.push_notification(Notification::error(error), cx)
                                         });
-                                    })
-                                    .detach();
-                            }));
-                    }
+                                    }
+                                })
+                                .detach();
+                        },
+                    ));
                 }
                 menu
             })
@@ -698,37 +624,20 @@ impl ChromaApp {
         self.saving = true;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let result = cx
-                .background_spawn(async { protocol::send(&Request::SaveClip) })
-                .await;
+            let result = cx.background_spawn(async { recorder::save_clip() }).await;
             this.update_in(cx, |app, window, cx| {
                 app.saving = false;
                 match result {
-                    Ok(Response::ClipSaved(path)) => {
-                        let name = path
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| path.display().to_string());
-                        window
-                            .push_notification(Notification::success(format!("Saved {name}")), cx);
+                    Ok(path) => {
+                        window.push_notification(
+                            Notification::success(recorder::saved_label(&path)),
+                            cx,
+                        );
                         app.view = View::Library;
                         app.select(Some(path), cx);
                         app.refresh_library(cx);
                     }
-                    Ok(Response::Error(e)) => window.push_notification(
-                        Notification::error(format!("Couldn't save clip: {e}")),
-                        cx,
-                    ),
-                    Ok(other) => window.push_notification(
-                        Notification::error(format!(
-                            "Unexpected response from the recorder: {other:?}"
-                        )),
-                        cx,
-                    ),
-                    Err(e) => window.push_notification(
-                        Notification::error(format!("Couldn't reach the recorder: {e}")),
-                        cx,
-                    ),
+                    Err(error) => window.push_notification(Notification::error(error), cx),
                 }
                 cx.notify();
             })
@@ -737,15 +646,12 @@ impl ChromaApp {
     }
 
     fn start_recorder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match clips::start_recorder() {
+        match recorder::start() {
             Ok(()) => {
                 self.recorder = RecorderState::Connecting;
                 cx.notify();
             }
-            Err(e) => window.push_notification(
-                Notification::error(format!("Couldn't start the recorder: {e}")),
-                cx,
-            ),
+            Err(error) => window.push_notification(Notification::error(error), cx),
         }
     }
 
@@ -1257,14 +1163,14 @@ impl ChromaApp {
         }
 
         let content_width = (available_width - 2. * GRID_PADDING).max(CARD_MIN_WIDTH);
-        let columns = (((content_width + GRID_GAP) / (CARD_MIN_WIDTH + GRID_GAP)).floor() as usize)
-            .clamp(1, 6);
+        let columns =
+            browse::columns(content_width.into(), CARD_MIN_WIDTH.into(), GRID_GAP.into()).min(6);
         self.grid_columns = columns;
         let card_width = (content_width - GRID_GAP * (columns - 1) as f32) / columns as f32;
         let thumb_height = card_width * 9. / 16.;
         let mut sections = Vec::with_capacity(groups.len());
-        for (g, (label, members)) in groups.into_iter().enumerate() {
-            let cards: Vec<AnyElement> = members
+        for (g, Group { label, clips }) in groups.into_iter().enumerate() {
+            let cards: Vec<AnyElement> = clips
                 .into_iter()
                 .enumerate()
                 .map(|(i, clip)| {
@@ -1490,12 +1396,10 @@ impl ChromaApp {
     }
 
     fn render_filters(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let mut games: Vec<_> = match &self.library {
-            Library::Ready(items) => items.iter().filter_map(Clip::game).collect(),
+        let games = match &self.library {
+            Library::Ready(items) => browse::games(items),
             _ => vec![],
         };
-        games.sort_by_key(|s| s.to_lowercase());
-        games.dedup();
         let app = cx.entity().downgrade();
         let label = if let Filter::Game(g) = &self.filter {
             g.clone()
@@ -1745,48 +1649,6 @@ fn hotkey_kbd(hotkey: &str) -> Kbd {
     Kbd::label(hotkey.to_string())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Direction {
-    Next,
-    Previous,
-    Up,
-    Down,
-}
-
-/// Moves a `(group, index)` position through day groups laid out in grids of `columns`.
-/// Up and down keep the column where possible, crossing into the neighbouring group at its edges.
-fn step(
-    lengths: &[usize],
-    (group, index): (usize, usize),
-    columns: usize,
-    direction: Direction,
-) -> Option<(usize, usize)> {
-    let columns = columns.max(1);
-    match direction {
-        Direction::Next if index + 1 < lengths[group] => Some((group, index + 1)),
-        Direction::Next => (group + 1 < lengths.len()).then_some((group + 1, 0)),
-        Direction::Previous if index > 0 => Some((group, index - 1)),
-        Direction::Previous => group.checked_sub(1).map(|g| (g, lengths[g] - 1)),
-        Direction::Down if index + columns < lengths[group] => Some((group, index + columns)),
-        Direction::Down => {
-            // On the last row of this group, but a shorter row below may still exist.
-            let last_row_start = (lengths[group] - 1) / columns * columns;
-            if index < last_row_start {
-                Some((group, lengths[group] - 1))
-            } else if group + 1 < lengths.len() {
-                Some((group + 1, (index % columns).min(lengths[group + 1] - 1)))
-            } else {
-                None
-            }
-        }
-        Direction::Up if index >= columns => Some((group, index - columns)),
-        Direction::Up => group.checked_sub(1).map(|g| {
-            let last_row_start = (lengths[g] - 1) / columns * columns;
-            (g, (last_row_start + index % columns).min(lengths[g] - 1))
-        }),
-    }
-}
-
 fn placeholder(
     icon: Option<IconName>,
     title: String,
@@ -1820,16 +1682,6 @@ fn list_windows() -> Vec<WindowTarget> {
     match protocol::send(&Request::ListWindows) {
         Ok(Response::Windows(windows)) => windows.into_iter().map(|entry| entry.target).collect(),
         _ => Vec::new(),
-    }
-}
-
-fn query_status() -> RecorderState {
-    match protocol::send(&Request::Status) {
-        Ok(Response::Status(status)) => RecorderState::Running(Box::new(status)),
-        Ok(Response::Error(e)) => RecorderState::Unreachable(e),
-        Ok(other) => RecorderState::Unreachable(format!("unexpected response {other:?}")),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => RecorderState::NotRunning,
-        Err(e) => RecorderState::Unreachable(e.to_string()),
     }
 }
 
@@ -1915,32 +1767,5 @@ impl Render for ChromaApp {
                 this.child(self.render_check_banner(cx))
             })
             .child(body)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn horizontal_steps_cross_group_edges() {
-        let lengths = [3, 2];
-        assert_eq!(step(&lengths, (0, 2), 3, Direction::Next), Some((1, 0)));
-        assert_eq!(step(&lengths, (1, 0), 3, Direction::Previous), Some((0, 2)));
-        assert_eq!(step(&lengths, (1, 1), 3, Direction::Next), None);
-        assert_eq!(step(&lengths, (0, 0), 3, Direction::Previous), None);
-    }
-
-    #[test]
-    fn vertical_steps_keep_the_column() {
-        // Group 0 has two rows of three (one short), group 1 one row of two.
-        let lengths = [5, 2];
-        assert_eq!(step(&lengths, (0, 1), 3, Direction::Down), Some((0, 4)));
-        assert_eq!(step(&lengths, (0, 2), 3, Direction::Down), Some((0, 4)));
-        assert_eq!(step(&lengths, (0, 4), 3, Direction::Down), Some((1, 1)));
-        assert_eq!(step(&lengths, (1, 1), 3, Direction::Up), Some((0, 4)));
-        assert_eq!(step(&lengths, (1, 0), 3, Direction::Up), Some((0, 3)));
-        assert_eq!(step(&lengths, (0, 4), 3, Direction::Up), Some((0, 1)));
-        assert_eq!(step(&lengths, (1, 1), 3, Direction::Down), None);
     }
 }

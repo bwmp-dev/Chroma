@@ -1,0 +1,784 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::thread;
+use std::time::Duration;
+
+use library::browse::Filter;
+use library::recorder::{self, Capture, RecorderState, query_status};
+use library::session::{self, ClipAction};
+use library::{clips, platform, thumbnail};
+use protocol::Mode;
+use windows_reactor::*;
+
+use super::card::CardAction;
+use super::keys::{self, Command, Focus};
+use super::library::{self as grid, Library};
+use super::settings::{self, Settings, Work};
+
+const STATUS_INTERVAL: Duration = Duration::from_secs(1);
+
+const APP_NAME: &str = "Chroma Native";
+const TITLE_BAR_HEIGHT: f64 = 48.0;
+const PANE_WIDTH: f64 = 300.0;
+/// Below this window width the navigation pane hides behind a button, as in Windows Settings.
+const PANE_MIN_WINDOW: f64 = 808.0;
+/// Longer than the pane takes to close. Showing it in a wide window before then leaves it clipped
+/// to its icons.
+const PANE_CLOSE_TIME: Duration = Duration::from_millis(200);
+pub const PAGE_MARGIN: f64 = 28.0;
+const SETTINGS_WIDTH: f64 = 1000.0;
+
+// windows-reactor has no named text styles or secondary text brush. These are the sizes of
+// WinUI's Title and Caption styles, and an opacity close to its secondary text color.
+const TITLE_SIZE: f64 = 28.0;
+pub const CAPTION_SIZE: f64 = 12.0;
+pub const SECONDARY_OPACITY: f64 = 0.75;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Page {
+    Library(Filter),
+    Settings,
+}
+
+impl Page {
+    fn from_key(key: &str) -> Option<Self> {
+        Some(match key {
+            "library" => Self::Library(Filter::All),
+            "clips" => Self::Library(Filter::Clips),
+            "screenshots" => Self::Library(Filter::Screenshots),
+            "favorites" => Self::Library(Filter::Favorites),
+            "settings" => Self::Settings,
+            _ => return None,
+        })
+    }
+
+    fn title(&self) -> &'static str {
+        match self {
+            Self::Library(Filter::Clips) => "Clips",
+            Self::Library(Filter::Screenshots) => "Screenshots",
+            Self::Library(Filter::Favorites) => "Favorites",
+            Self::Library(_) => "Library",
+            Self::Settings => "Settings",
+        }
+    }
+}
+
+/// What a notice is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Action {
+    StartRecorder,
+    SaveClip,
+    Screenshot,
+    Clip(ClipAction),
+}
+
+struct Notice {
+    /// The clip it is about, if any.
+    clip: Option<PathBuf>,
+    severity: InfoBarSeverity,
+    text: String,
+}
+
+/// The latest notice of each action, so one action never hides another's error.
+#[derive(Default)]
+struct Notices(BTreeMap<Action, Notice>);
+
+impl Notices {
+    /// Shows an action's error or the text it succeeded with, in place of its last notice. With
+    /// nothing to show, only a notice about the same clip is removed.
+    fn finish(
+        &mut self,
+        action: Action,
+        clip: Option<PathBuf>,
+        result: Result<Option<String>, String>,
+    ) {
+        let (severity, text) = match result {
+            Ok(Some(text)) => (InfoBarSeverity::Success, text),
+            Err(e) => (InfoBarSeverity::Error, e),
+            Ok(None) => {
+                if self.0.get(&action).is_some_and(|last| last.clip == clip) {
+                    self.0.remove(&action);
+                }
+                return;
+            }
+        };
+        let notice = Notice {
+            clip,
+            severity,
+            text,
+        };
+        self.0.insert(action, notice);
+    }
+}
+
+struct Recorder {
+    state: RecorderState,
+    /// Raised when the recorder is started, so a status asked for earlier is ignored.
+    starts: u32,
+}
+
+impl Default for Recorder {
+    fn default() -> Self {
+        Self {
+            state: RecorderState::Connecting,
+            starts: 0,
+        }
+    }
+}
+
+impl Recorder {
+    fn starting(&mut self) {
+        self.state = RecorderState::Connecting;
+        self.starts += 1;
+    }
+
+    fn last_clip(&self) -> Option<&PathBuf> {
+        match &self.state {
+            RecorderState::Running(status) => status.last_clip.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Returns whether it saved a new clip. `starts` is the value from when the state was asked
+    /// for.
+    fn apply(&mut self, starts: u32, state: RecorderState) -> bool {
+        if starts != self.starts {
+            return false;
+        }
+        let last_clip = self.last_clip().cloned();
+        self.state = state;
+        self.last_clip().is_some() && self.last_clip() != last_clip.as_ref()
+    }
+}
+
+fn open_folder(folder: &Path) -> Result<(), String> {
+    // Explorer opens another folder instead of failing.
+    if !folder.is_dir() {
+        return Err(format!("{} doesn't exist", folder.display()));
+    }
+    clips::open_with_default_app(folder).map_err(|e| e.to_string())
+}
+
+pub struct Shell {
+    page: Page,
+    search: String,
+    search_box: ElementRef<AutoSuggestBox>,
+    /// Raised each time the search box should take the keyboard focus.
+    searches: u32,
+    recorder: Recorder,
+    notices: Notices,
+    saving_clip: bool,
+    library: Library,
+    settings: Settings,
+    narrow: bool,
+    /// Whether the user opened the pane while it is hidden at narrow widths.
+    pane_open: bool,
+    /// Kept because dropping the timer cancels it.
+    status_timer: Option<ComponentTimer>,
+    library_timer: Option<ComponentTimer>,
+    _config_timer: ComponentTimer,
+    /// Set while the window is wide again but the pane may still be closing.
+    widen_timer: Option<ComponentTimer>,
+}
+
+pub enum Message {
+    Opened,
+    IconSet(Result<(), String>),
+    Navigate(Option<Page>),
+    Search(String),
+    Resized(WindowSize),
+    Widen,
+    TogglePane,
+    PaneOpen(bool),
+    QueryStatus,
+    /// The state, and `Recorder::starts` when it was asked for.
+    Status(u32, RecorderState),
+    StartRecorder,
+    SaveClip,
+    ClipSaved(Result<Option<String>, String>),
+    Capture(Capture),
+    Finished(Action, Result<(), String>),
+    DismissNotice(Action),
+    Key(Command),
+    Library(grid::Event),
+    Settings(settings::Event),
+}
+
+impl Component for Shell {
+    type Input = ();
+    type Message = Message;
+
+    fn create(_: &(), context: &ComponentContext<Self>) -> Self {
+        context.spawn_background(|_| Message::Status(0, query_status()));
+        let mut shell = Self {
+            page: Page::Library(Filter::All),
+            search: String::new(),
+            search_box: ElementRef::new(),
+            searches: 0,
+            recorder: Recorder::default(),
+            notices: Notices::default(),
+            saving_clip: false,
+            library: Library::new(
+                context.callback(|action| Message::Library(grid::Event::Card(action))),
+            ),
+            settings: Settings::default(),
+            narrow: false,
+            pane_open: false,
+            status_timer: None,
+            library_timer: None,
+            _config_timer: context.set_timeout(
+                session::CONFIG_TIMEOUT,
+                session_message(session::Event::ConfigLate),
+            ),
+            widen_timer: None,
+        };
+        shell.update_library(grid::Event::Session(session::Event::Tick), context);
+        shell
+    }
+
+    fn update(&mut self, message: Message, context: &ComponentContext<Self>) {
+        match message {
+            Message::Opened => {
+                _ = context.run_window(|window| {
+                    Message::IconSet(
+                        platform::set_window_icon(window.as_raw()).map_err(|e| e.to_string()),
+                    )
+                });
+            }
+            Message::IconSet(Ok(())) => {}
+            Message::IconSet(Err(e)) => eprintln!("Couldn't set the window icon: {e}"),
+            Message::Navigate(Some(page)) => self.navigate(page, context),
+            Message::Navigate(None) => {}
+            Message::Search(text) => {
+                self.search = text;
+                self.show_library(context);
+            }
+            Message::Resized(size) => {
+                if size.width < PANE_MIN_WINDOW {
+                    self.narrow = true;
+                    self.widen_timer = None;
+                } else if self.narrow && self.widen_timer.is_none() {
+                    self.widen_timer = Some(context.set_timeout(PANE_CLOSE_TIME, Message::Widen));
+                }
+            }
+            Message::Widen => {
+                self.widen_timer = None;
+                self.narrow = false;
+                self.pane_open = false;
+            }
+            Message::TogglePane => self.pane_open = !self.pane_open,
+            Message::PaneOpen(open) => self.pane_open = open && self.narrow,
+            Message::QueryStatus => {
+                let starts = self.recorder.starts;
+                context.spawn_background(move |_| Message::Status(starts, query_status()));
+            }
+            Message::Status(starts, state) => {
+                if self.recorder.apply(starts, state) {
+                    self.update_library(grid::Event::Session(session::Event::Refresh), context);
+                }
+                self.status_timer =
+                    Some(context.set_timeout(STATUS_INTERVAL, Message::QueryStatus));
+            }
+            Message::StartRecorder => {
+                self.recorder.starting();
+                context.spawn_background(|_| {
+                    Message::Finished(Action::StartRecorder, recorder::start())
+                });
+            }
+            Message::SaveClip if !self.saving_clip => {
+                self.saving_clip = true;
+                context.spawn_background(|_| {
+                    Message::ClipSaved(
+                        recorder::save_clip().map(|path| Some(recorder::saved_label(&path))),
+                    )
+                });
+            }
+            Message::SaveClip => {}
+            Message::ClipSaved(result) => {
+                self.saving_clip = false;
+                self.notices.finish(Action::SaveClip, None, result);
+            }
+            Message::Capture(capture) => {
+                context.spawn_background(move |_| {
+                    thread::sleep(recorder::MENU_CLOSE_DELAY);
+                    Message::Finished(Action::Screenshot, recorder::take_screenshot(capture))
+                });
+            }
+            Message::Finished(action, result) => {
+                self.notices.finish(action, None, result.map(|()| None));
+            }
+            Message::DismissNotice(action) => _ = self.notices.0.remove(&action),
+            Message::Key(Command::Search) => self.focus_search(context),
+            Message::Key(Command::Settings) => self.toggle_settings(context),
+            Message::Key(_) => {}
+            Message::Library(event) => self.update_library(event, context),
+            Message::Settings(event) => match self.settings.handle(event) {
+                Some(Work::SaveAutostart(enabled)) => {
+                    context.spawn_background(move |_| {
+                        let result =
+                            platform::set_autostart(APP_NAME, enabled).map_err(|e| e.to_string());
+                        Message::Settings(settings::Event::AutostartSaved(result))
+                    });
+                }
+                Some(Work::OpenFolder(folder)) => {
+                    context.spawn_background(move |_| {
+                        Message::Settings(settings::Event::FolderOpened(open_folder(&folder)))
+                    });
+                }
+                None => {}
+            },
+        }
+    }
+
+    fn view(&self, _: &(), context: &mut ViewContext<Self>) -> View {
+        context.window_title(APP_NAME);
+        context.window_visuals(
+            WindowVisuals::new()
+                .backdrop(SystemBackdrop::Mica)
+                .client_size(1200.0, 760.0)
+                .constraints(WindowConstraints {
+                    min_width: Some(760.0),
+                    min_height: Some(460.0),
+                    ..Default::default()
+                }),
+        );
+        context.on_window_size(context.callback(Message::Resized));
+        // Effects run before the window is shown. The message is handled after that.
+        let sender = context.sender();
+        context.use_effect("opened", (), move || {
+            _ = sender.send(Message::Opened);
+            None
+        });
+        let (searching, search_box) = (self.searches > 0, self.search_box.clone());
+        context.use_effect("search", self.searches, move || {
+            if searching {
+                _ = search_box.request_focus();
+            }
+            None
+        });
+        context.use_effect_guard("viewport", (), self.library.observe(context.sender()));
+
+        let narrow = self.narrow;
+        let title_bar = TitleBar::new()
+            .preferred_height(WindowTitleBarHeight::Tall)
+            .height(TITLE_BAR_HEIGHT)
+            .title(APP_NAME)
+            .is_pane_toggle_button_visible(narrow)
+            .on_pane_toggle_requested(context.callback(|()| Message::TogglePane));
+        let navigation = NavigationView::new()
+            .grid_row(1)
+            .pane_display_mode(if narrow {
+                NavigationViewPaneDisplayMode::LeftMinimal
+            } else {
+                NavigationViewPaneDisplayMode::Left
+            })
+            .is_pane_open(!narrow || self.pane_open)
+            .on_is_pane_open_changed(context.callback(Message::PaneOpen))
+            .open_pane_length(PANE_WIDTH)
+            .is_pane_toggle_button_visible(false)
+            .is_back_button_visible(NavigationViewBackButtonVisible::Collapsed)
+            .is_settings_visible(false)
+            .always_show_header(false)
+            .pane_custom_content(
+                AutoSuggestBox::new()
+                    .element_ref(&self.search_box)
+                    .automation_name("Search clips and screenshots")
+                    .placeholder_text("Search clips and screenshots")
+                    .query_icon(Symbol::Find)
+                    .margin(Thickness::new(16.0, 0.0, 16.0, 8.0))
+                    .text(&self.search)
+                    .on_text_changed(
+                        context.callback(|text: Rc<str>| Message::Search(text.to_string())),
+                    ),
+            )
+            .menu_items((
+                self.navigation_item("library", Symbol::Library),
+                self.navigation_item("clips", Symbol::Video),
+                self.navigation_item("screenshots", Symbol::Pictures),
+                self.navigation_item("favorites", Symbol::OutlineStar),
+            ))
+            .footer_menu_items((self.navigation_item("settings", Symbol::Setting),))
+            .on_selected_tag_changed(context.callback(|key: Option<Rc<str>>| {
+                Message::Navigate(key.and_then(|key| Page::from_key(&key)))
+            }))
+            .content(
+                Grid::new().children((
+                    // Covers the content panel and outline that NavigationView draws, which Windows
+                    // Settings doesn't have. Its theme resources can't be overridden from here.
+                    SystemBackdropElement::new()
+                        .system_backdrop(SystemBackdrop::Mica)
+                        .margin(Thickness::new(-1.0, -1.0, 0.0, 0.0)),
+                    self.page(context),
+                )),
+            );
+        let focus = if self.library.dialogs().is_open() {
+            Focus::Dialog
+        } else {
+            Focus::Elsewhere
+        };
+        let run = context.callback(Message::Key);
+        Border::new()
+            .on_preview_key_down(keys::on_key(focus, move |command| run.call(command)))
+            .content(
+                Grid::new()
+                    .rows([GridLength::Auto, GridLength::STAR])
+                    .children((title_bar, navigation)),
+            )
+            .content_dialog(self.library.dialogs().view(context))
+    }
+}
+
+impl Shell {
+    fn navigate(&mut self, page: Page, context: &ComponentContext<Self>) {
+        if page == Page::Settings && self.page != page {
+            let read = self.settings.open();
+            context.spawn_background(move |_| {
+                let enabled = platform::autostart_enabled(APP_NAME);
+                Message::Settings(settings::Event::AutostartLoaded(read, enabled))
+            });
+        }
+        self.page = page;
+        self.show_library(context);
+    }
+
+    fn focus_search(&mut self, context: &ComponentContext<Self>) {
+        if self.page == Page::Settings {
+            self.navigate(Page::Library(self.library.filter().clone()), context);
+        }
+        self.pane_open = self.narrow;
+        self.searches += 1;
+    }
+
+    fn toggle_settings(&mut self, context: &ComponentContext<Self>) {
+        if self.page == Page::Settings {
+            self.navigate(Page::Library(self.library.filter().clone()), context);
+            let work = self.library.focus_selected();
+            self.run(work, context);
+        } else {
+            self.navigate(Page::Settings, context);
+        }
+    }
+
+    fn show_library(&mut self, context: &ComponentContext<Self>) {
+        if let Page::Library(filter) = &self.page {
+            let work = self.library.show(filter, &self.search);
+            self.run(work, context);
+        }
+    }
+
+    fn update_library(&mut self, event: grid::Event, context: &ComponentContext<Self>) {
+        let work = self.library.handle(event);
+        self.run(work, context);
+    }
+
+    fn run(
+        &mut self,
+        work: impl IntoIterator<Item = grid::Work>,
+        context: &ComponentContext<Self>,
+    ) {
+        for work in work {
+            match work {
+                grid::Work::Session(session::Work::Wait) => {
+                    self.library_timer = Some(
+                        context
+                            .set_timeout(session::INTERVAL, session_message(session::Event::Tick)),
+                    );
+                }
+                grid::Work::Session(session::Work::ShowFolder(folder)) => {
+                    self.settings.handle(settings::Event::FolderLoaded(folder));
+                }
+                grid::Work::Session(session::Work::Notify(action, path, result)) => {
+                    self.notices
+                        .finish(Action::Clip(action), Some(path), result);
+                }
+                grid::Work::Session(work) => {
+                    context.spawn_background(move |_| {
+                        session_message(session::run(work).expect("all other work has a result"))
+                    });
+                }
+                grid::Work::LoadThumbnail(clip) => {
+                    context.spawn_background(move |_| {
+                        let loaded = thumbnail::load(&clip, thumbnail::WIDTH);
+                        // A file that can't be shown keeps its placeholder.
+                        let image = loaded.frame.and_then(|frame| thumbnail::png(&frame).ok());
+                        Message::Library(grid::Event::ThumbnailLoaded(
+                            clip,
+                            image.map(EncodedImage::new),
+                            loaded.duration,
+                        ))
+                    });
+                }
+                grid::Work::Scroll(offset) => self.library.scroll_to(offset),
+            }
+        }
+    }
+
+    fn screenshots_only(&self) -> bool {
+        match &self.recorder.state {
+            RecorderState::Running(status) => !status.capabilities.replay,
+            _ => self.library.screenshots_only(),
+        }
+    }
+
+    fn navigation_item(&self, key: &str, icon: Symbol) -> NavigationViewItem {
+        let page = Page::from_key(key).expect("navigation keys name a page");
+        NavigationViewItem::new()
+            .tag(key)
+            .icon(icon)
+            .content(page.title())
+            .is_selected(page == self.page)
+    }
+
+    fn page(&self, context: &ViewContext<Self>) -> View {
+        let heading = Grid::new()
+            .columns([GridLength::STAR, GridLength::Auto])
+            .min_height(36.0)
+            .children((
+                TextBlock::new()
+                    .text(self.page.title())
+                    .font_size(TITLE_SIZE)
+                    .font_weight(FontWeight::SEMI_BOLD)
+                    .automation_heading_level(AutomationHeadingLevel::Level1),
+                StackPanel::new()
+                    .grid_column(1)
+                    .orientation(Orientation::Horizontal)
+                    .spacing(8.0)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .children(self.commands(context)),
+            ));
+        let mut header = vec![keyed("heading", heading)];
+        header.extend(self.info_bars(context));
+        let header = StackPanel::new().spacing(16.0).keyed_children(header);
+
+        let page = Grid::new()
+            .rows([GridLength::Auto, GridLength::STAR])
+            .margin(Thickness::new(PAGE_MARGIN, 8.0, PAGE_MARGIN, 0.0));
+        match &self.page {
+            Page::Library(_) => page
+                .children((
+                    header,
+                    // The key gives each page its own scroll position.
+                    Grid::new()
+                        .grid_row(1)
+                        .margin(Thickness::new(0.0, 8.0, 0.0, 0.0))
+                        .keyed_children([keyed(
+                            self.page.title(),
+                            page_keys(context, self.library.page(self.screenshots_only())),
+                        )]),
+                ))
+                .into(),
+            Page::Settings => {
+                let settings = settings::page(&self.settings, context);
+                page.children((
+                    header.max_width(SETTINGS_WIDTH),
+                    // ScrollViewer misplaces content that has a maximum width of its own.
+                    ScrollViewer::new().grid_row(1).content(
+                        Grid::new().children((Border::new()
+                            .max_width(SETTINGS_WIDTH)
+                            .padding(Thickness::new(0.0, 20.0, 0.0, PAGE_MARGIN))
+                            .content(settings),)),
+                    ),
+                ))
+                .into()
+            }
+        }
+    }
+
+    fn commands(&self, context: &ViewContext<Self>) -> Vec<View> {
+        if self.page == Page::Settings {
+            return Vec::new();
+        }
+        let mut commands = Vec::new();
+        match &self.recorder.state {
+            RecorderState::NotRunning => commands.push(
+                Button::new()
+                    .style(ButtonStyle::Accent)
+                    .content("Start recorder")
+                    .on_click(context.callback(|()| Message::StartRecorder))
+                    .into(),
+            ),
+            RecorderState::Running(status) => {
+                if !status.capabilities.screenshot_modes.is_empty() {
+                    commands.push(screenshot_button(
+                        status.capabilities.screenshot_modes.clone(),
+                        context,
+                    ));
+                }
+                if status.capabilities.replay {
+                    commands.push(
+                        Button::new()
+                            .style(ButtonStyle::Accent)
+                            .content("Save clip")
+                            .is_enabled(status.recording && !self.saving_clip)
+                            .on_click(context.callback(|()| Message::SaveClip))
+                            .into(),
+                    );
+                }
+            }
+            RecorderState::Connecting | RecorderState::Unreachable(_) => {}
+        }
+        // The game filter has its own arrow keys.
+        let filter = self.library.game_filter(context).into_iter();
+        let commands = commands
+            .into_iter()
+            .map(|command| page_keys(context, command));
+        filter.chain(commands).collect()
+    }
+
+    fn info_bars(&self, context: &ViewContext<Self>) -> Vec<KeyedView> {
+        let problem = match &self.recorder.state {
+            RecorderState::Unreachable(e) => Some(("Recorder unreachable", e)),
+            RecorderState::Running(status) => {
+                status.error.as_ref().map(|e| ("Recording stopped", e))
+            }
+            RecorderState::Connecting | RecorderState::NotRunning => None,
+        };
+        let mut bars = Vec::new();
+        if let Some((title, reason)) = problem {
+            bars.push(keyed(
+                "problem",
+                InfoBar::new()
+                    .severity(InfoBarSeverity::Error)
+                    .title(title)
+                    .message(reason)
+                    .is_closable(false)
+                    .is_open(true),
+            ));
+        }
+        for (&action, notice) in &self.notices.0 {
+            bars.push(keyed(
+                format!("{action:?}"),
+                InfoBar::new()
+                    .severity(notice.severity)
+                    .message(&notice.text)
+                    .is_open(true)
+                    .on_closed(context.callback(move |()| Message::DismissNotice(action))),
+            ));
+        }
+        for (action, error) in self.settings.errors() {
+            bars.push(keyed(
+                format!("settings {action:?}"),
+                InfoBar::new()
+                    .severity(InfoBarSeverity::Error)
+                    .message(error)
+                    .is_open(true)
+                    .on_closed(context.callback(move |()| {
+                        Message::Settings(settings::Event::DismissError(action))
+                    })),
+            ));
+        }
+        bars
+    }
+}
+
+fn session_message(event: session::Event) -> Message {
+    Message::Library(grid::Event::Session(event))
+}
+
+/// Lets the arrow keys reach the clips from a part of a library page.
+fn page_keys(context: &ViewContext<Shell>, content: View) -> View {
+    let run =
+        context.callback(|command| Message::Library(grid::Event::Card(CardAction::Key(command))));
+    Border::new()
+        .on_preview_key_down(keys::on_key(Focus::Page, move |command| run.call(command)))
+        .content(content)
+        .into()
+}
+
+fn screenshot_button(modes: Vec<Mode>, context: &ViewContext<Shell>) -> View {
+    let items = recorder::captures(&modes)
+        .map(|capture| MenuItem::item(capture.label, capture.label))
+        .collect::<Vec<_>>();
+    let menu = Menu::new(
+        items,
+        context.callback(move |key: Key| {
+            let capture = recorder::captures(&modes)
+                .find(|capture| key.as_str() == Some(capture.label))
+                .expect("the menu only offers captures");
+            Message::Capture(capture)
+        }),
+    );
+    DropDownButton::new().content("Screenshot").menu(menu)
+}
+
+#[cfg(test)]
+mod tests {
+    use protocol::Status;
+
+    use super::*;
+
+    #[test]
+    fn navigation_keys_map_to_pages() {
+        for (key, page) in [
+            ("library", Page::Library(Filter::All)),
+            ("clips", Page::Library(Filter::Clips)),
+            ("screenshots", Page::Library(Filter::Screenshots)),
+            ("favorites", Page::Library(Filter::Favorites)),
+            ("settings", Page::Settings),
+        ] {
+            assert_eq!(Page::from_key(key), Some(page), "{key}");
+        }
+        assert_eq!(Page::from_key("unknown"), None);
+    }
+
+    #[test]
+    fn a_status_from_before_the_recorder_started_is_ignored() {
+        let mut recorder = Recorder::default();
+        let before = recorder.starts;
+        recorder.starting();
+        recorder.apply(before, RecorderState::NotRunning);
+        assert!(matches!(recorder.state, RecorderState::Connecting));
+        recorder.apply(recorder.starts, RecorderState::NotRunning);
+        assert!(matches!(recorder.state, RecorderState::NotRunning));
+    }
+
+    #[test]
+    fn only_a_new_clip_calls_for_a_scan() {
+        let running = |clip: Option<&str>| {
+            RecorderState::Running(Box::new(Status {
+                last_clip: clip.map(PathBuf::from),
+                ..Status::default()
+            }))
+        };
+        let mut recorder = Recorder::default();
+        assert!(!recorder.apply(0, running(None)));
+        assert!(recorder.apply(0, running(Some("a.mp4"))));
+        assert!(!recorder.apply(0, running(Some("a.mp4"))));
+        assert!(!recorder.apply(1, running(Some("b.mp4"))));
+        assert!(recorder.apply(0, running(Some("b.mp4"))));
+        assert!(!recorder.apply(0, RecorderState::NotRunning));
+    }
+
+    #[test]
+    fn another_clip_does_not_clear_an_error() {
+        let mut notices = Notices::default();
+        let [a, b] = ["a.png", "b.png"].map(|name| Some(PathBuf::from(name)));
+        notices.finish(
+            Action::Clip(ClipAction::Favorite),
+            a.clone(),
+            Err("denied".into()),
+        );
+        notices.finish(Action::Clip(ClipAction::Favorite), b, Ok(None));
+        assert_eq!(notices.0.len(), 1);
+        notices.finish(Action::Clip(ClipAction::Favorite), a, Ok(None));
+        assert!(notices.0.is_empty());
+    }
+
+    #[test]
+    fn only_the_same_action_clears_an_error() {
+        let mut notices = Notices::default();
+        let texts = |notices: &Notices| {
+            let texts = notices.0.values().map(|notice| notice.text.clone());
+            texts.collect::<Vec<_>>()
+        };
+        notices.finish(Action::StartRecorder, None, Err("missing".into()));
+        notices.finish(Action::Screenshot, None, Ok(None));
+        notices.finish(Action::SaveClip, None, Ok(Some("Saved Match.mp4".into())));
+        assert_eq!(texts(&notices), ["missing", "Saved Match.mp4"]);
+
+        notices.finish(Action::SaveClip, None, Err("disk full".into()));
+        notices.finish(Action::StartRecorder, None, Ok(None));
+        assert_eq!(texts(&notices), ["disk full"]);
+    }
+}

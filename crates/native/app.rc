@@ -1,0 +1,24 @@
+#include <winver.h>
+
+1 ICON "../../assets/chroma.ico"
+
+1 VERSIONINFO
+FILEVERSION VERSION_NUMBERS
+PRODUCTVERSION VERSION_NUMBERS
+FILETYPE VFT_APP
+{
+    BLOCK "StringFileInfo"
+    {
+        BLOCK "040904B0"
+        {
+            VALUE "FileDescription", "Chroma Native"
+            VALUE "ProductName", "Chroma Native"
+            VALUE "FileVersion", VERSION_TEXT
+            VALUE "ProductVersion", VERSION_TEXT
+        }
+    }
+    BLOCK "VarFileInfo"
+    {
+        VALUE "Translation", 0x0409, 0x04B0
+    }
+}

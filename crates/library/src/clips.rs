@@ -1,7 +1,6 @@
 use crate::platform::recycle;
 pub use crate::platform::{
     autostart_enabled, copy_to_clipboard, open_with_default_app, set_autostart, show_in_explorer,
-    start_recorder,
 };
 use chrono::{DateTime, Datelike, Local, NaiveDate};
 use std::fs;
@@ -91,26 +90,12 @@ pub fn parse_time(text: &str) -> Option<f64> {
     Some(total)
 }
 
-/// Updates the favorites file in the clip's folder; failures are reported, not hidden.
-fn update_favorites(
-    dir: &Path,
-    change: impl FnOnce(&mut std::collections::HashSet<String>),
-) -> io::Result<()> {
-    let mut favorites = protocol::load_favorites(dir)?;
-    let before = favorites.clone();
-    change(&mut favorites);
-    if favorites != before {
-        protocol::save_favorites(dir, &favorites)?;
-    }
-    Ok(())
-}
-
 pub fn set_favorite(path: &Path, favorite: bool) -> io::Result<()> {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return Ok(());
     };
     let name = name.to_string_lossy().into_owned();
-    update_favorites(dir, |favorites| {
+    protocol::update_favorites(dir, |favorites| {
         if favorite {
             favorites.insert(name);
         } else {
@@ -176,7 +161,7 @@ pub fn scan(dir: &Path) -> io::Result<Vec<Clip>> {
     Ok(clips)
 }
 
-pub(crate) fn format_size(bytes: u64) -> String {
+pub fn format_size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
     if bytes < 1024 {
         return format!("{bytes} B");
@@ -257,7 +242,7 @@ pub fn rename(path: &Path, new_name: &str) -> io::Result<PathBuf> {
             old.to_string_lossy().into_owned(),
             new.to_string_lossy().into_owned(),
         );
-        update_favorites(dir, |favorites| {
+        protocol::update_favorites(dir, |favorites| {
             if favorites.remove(&old) {
                 favorites.insert(new);
             }
@@ -393,6 +378,18 @@ mod tests {
         set_favorite(&renamed, false).unwrap();
         assert!(protocol::load_favorites(&dir).unwrap().is_empty());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn favorite_changes_at_the_same_time_are_all_kept() {
+        let folder = tempfile::tempdir().unwrap();
+        std::thread::scope(|scope| {
+            for i in 0..16 {
+                let path = folder.path().join(format!("{i}.png"));
+                scope.spawn(move || set_favorite(&path, true).unwrap());
+            }
+        });
+        assert_eq!(protocol::load_favorites(folder.path()).unwrap().len(), 16);
     }
 
     #[test]

@@ -6,9 +6,9 @@
 //! Non-Rust clients can also pipe a request to chroma-ctl request instead of opening IPC.
 
 use std::collections::HashSet;
-use std::fs;
 #[cfg(windows)]
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
+use std::fs::{self, File};
 #[cfg(any(unix, windows))]
 use std::io::BufReader;
 use std::io::{self, BufRead, Read, Write};
@@ -597,6 +597,8 @@ pub fn parse_clip_stem(stem: &str) -> Option<AutoName> {
 }
 
 const FAVORITES_FILE: &str = ".chroma-favorites.json";
+const FAVORITES_LOCK: &str = ".chroma-favorites.lock";
+const NEW_FAVORITES_FILE: &str = ".chroma-favorites.json.new";
 
 #[derive(Serialize, Deserialize, Default)]
 struct FavoritesFile {
@@ -614,12 +616,33 @@ pub fn load_favorites(dir: &Path) -> io::Result<HashSet<String>> {
     }
 }
 
-pub fn save_favorites(dir: &Path, favorites: &HashSet<String>) -> io::Result<()> {
+/// Changes the favorites in `dir`, one change at a time across all processes.
+pub fn update_favorites(dir: &Path, change: impl FnOnce(&mut HashSet<String>)) -> io::Result<()> {
+    // The favorites file itself is replaced by each change, so it can't carry the lock.
+    let lock = File::create(dir.join(FAVORITES_LOCK))?;
+    // Some network drives can't lock files. Favorites still have to work there.
+    let _ = lock.lock();
+    let mut favorites = load_favorites(dir)?;
+    let before = favorites.clone();
+    change(&mut favorites);
+    if favorites != before {
+        save_favorites(dir, &favorites)?;
+    }
+    Ok(())
+}
+
+fn save_favorites(dir: &Path, favorites: &HashSet<String>) -> io::Result<()> {
     let mut names: Vec<String> = favorites.iter().cloned().collect();
     names.sort();
     let text = serde_json::to_string_pretty(&FavoritesFile { favorites: names })
         .map_err(io::Error::other)?;
-    fs::write(dir.join(FAVORITES_FILE), text)
+    // Readers take no lock, so they must find either the old file or the complete new one.
+    let path = dir.join(NEW_FAVORITES_FILE);
+    let mut file = File::create(&path)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(path, dir.join(FAVORITES_FILE))
 }
 
 const MUTED_AUDIO_DIR: &str = ".chroma-muted";
@@ -894,6 +917,61 @@ mod tests {
             clip_stem(Some(" :: "), [2026, 1, 2], [3, 4, 5]),
             "Chroma_2026-01-02_03-04-05"
         );
+    }
+
+    fn add_favorite(dir: &Path, name: &str) -> io::Result<()> {
+        update_favorites(dir, |favorites| _ = favorites.insert(name.into()))
+    }
+
+    #[test]
+    fn a_favorite_change_waits_for_another_process() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        let lock = File::create(dir.join(FAVORITES_LOCK)).unwrap();
+        lock.lock().unwrap();
+        std::thread::scope(|scope| {
+            let change = scope.spawn(|| add_favorite(dir, "b.mp4"));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!change.is_finished());
+            save_favorites(dir, &["a.mp4".to_string()].into()).unwrap();
+            lock.unlock().unwrap();
+            change.join().unwrap().unwrap();
+        });
+        assert_eq!(
+            load_favorites(dir).unwrap(),
+            ["a.mp4".to_string(), "b.mp4".to_string()].into()
+        );
+    }
+
+    #[test]
+    fn favorites_changed_at_the_same_time_are_kept_and_never_read_in_part() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        add_favorite(dir, "kept.mp4").unwrap();
+        std::thread::scope(|scope| {
+            let writers = [0, 1, 2, 3].map(|writer| {
+                scope.spawn(move || {
+                    for i in 0..25 {
+                        add_favorite(dir, &format!("{writer}-{i}.mp4")).unwrap();
+                    }
+                })
+            });
+            while !writers.iter().all(|writer| writer.is_finished()) {
+                assert!(load_favorites(dir).unwrap().contains("kept.mp4"));
+            }
+        });
+        assert_eq!(load_favorites(dir).unwrap().len(), 101);
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_old_favorites() {
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path();
+        add_favorite(dir, "a.mp4").unwrap();
+        // Nothing can be written over a folder.
+        fs::create_dir(dir.join(NEW_FAVORITES_FILE)).unwrap();
+        assert!(add_favorite(dir, "b.mp4").is_err());
+        assert_eq!(load_favorites(dir).unwrap(), ["a.mp4".to_string()].into());
     }
 
     #[test]

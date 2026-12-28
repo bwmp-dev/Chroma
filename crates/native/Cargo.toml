@@ -1,0 +1,21 @@
+[package]
+name = "chroma-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+library.workspace = true
+protocol.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+windows-reactor = "=0.101.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
+gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
+windows-reactor-setup = "=0.101.0"

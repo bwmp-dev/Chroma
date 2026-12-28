@@ -1,0 +1,175 @@
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use adw::prelude::*;
+use gtk::accessible;
+use gtk::glib::{self, clone};
+
+const CANCEL: &str = "cancel";
+const RENAME: &str = "rename";
+const DELETE: &str = "delete";
+
+/// Asks for a clip's new name, and stays open until the clip has it.
+pub struct RenameDialog {
+    dialog: adw::AlertDialog,
+    entry: gtk::Entry,
+    error: gtk::Label,
+    path: PathBuf,
+    title: String,
+    /// Whether the entered name is being given to the clip.
+    renaming: Cell<bool>,
+    /// Whether the last attempt to close it was the Rename button.
+    submitted: Cell<bool>,
+}
+
+impl RenameDialog {
+    pub fn new(path: PathBuf, title: &str, rename: impl Fn(&Path, String) + 'static) -> Rc<Self> {
+        let entry = gtk::Entry::builder()
+            .text(title)
+            .activates_default(true)
+            .build();
+        entry.update_property(&[accessible::Property::Label("Name")]);
+        let error = gtk::Label::builder()
+            .css_classes(["error", "caption"])
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .visible(false)
+            .build();
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        content.append(&entry);
+        content.append(&error);
+        let dialog = adw::AlertDialog::builder()
+            .heading("Rename")
+            .extra_child(&content)
+            .default_response(RENAME)
+            .close_response(CANCEL)
+            // Any response would close it, also one that fails.
+            .can_close(false)
+            .focus_widget(&entry)
+            .build();
+        dialog.add_responses(&[(CANCEL, "Cancel"), (RENAME, "Rename")]);
+        dialog.set_response_appearance(RENAME, adw::ResponseAppearance::Suggested);
+
+        let this = Rc::new(Self {
+            dialog,
+            entry,
+            error,
+            path,
+            title: title.into(),
+            renaming: Cell::new(false),
+            submitted: Cell::new(false),
+        });
+        this.connect(rename);
+        this
+    }
+
+    fn connect(self: &Rc<Self>, rename: impl Fn(&Path, String) + 'static) {
+        self.entry.connect_changed(clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| {
+                this.show_error(None);
+                this.show_state();
+            }
+        ));
+        self.dialog.connect_response(
+            Some(RENAME),
+            clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |_, _| {
+                    // The title of a name that isn't valid text differs from the name itself.
+                    if this.entry.text() == this.title {
+                        return;
+                    }
+                    this.submitted.set(true);
+                    this.renaming.set(true);
+                    this.show_state();
+                    rename(&this.path, this.entry.text().into());
+                }
+            ),
+        );
+        // Both buttons and Escape try to close it, and a button gives its response after that.
+        self.dialog.connect_close_attempt(clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| {
+                this.submitted.set(false);
+                glib::idle_add_local_once(clone!(
+                    #[weak]
+                    this,
+                    move || {
+                        if !this.submitted.get() {
+                            this.dialog.force_close();
+                        }
+                    }
+                ));
+            }
+        ));
+    }
+
+    pub fn dialog(&self) -> &adw::AlertDialog {
+        &self.dialog
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Whether it waits for the result of a rename.
+    pub fn is_renaming(&self) -> bool {
+        self.renaming.get()
+    }
+
+    /// Closes the dialog, or says why the clip couldn't be renamed.
+    pub fn finish(&self, error: Option<&str>) {
+        self.renaming.set(false);
+        self.show_state();
+        if error.is_none() {
+            self.dialog.force_close();
+            return;
+        }
+        self.show_error(error);
+        self.entry.grab_focus();
+    }
+
+    fn show_state(&self) {
+        let renaming = self.renaming.get();
+        let named = !self.entry.text().trim().is_empty();
+        self.entry.set_editable(!renaming);
+        self.dialog.set_response_enabled(RENAME, named && !renaming);
+    }
+
+    fn show_error(&self, error: Option<&str>) {
+        self.error.set_label(error.unwrap_or_default());
+        self.error.set_visible(error.is_some());
+        let invalid = match error {
+            Some(error) => {
+                self.entry.add_css_class("error");
+                self.entry
+                    .announce(error, gtk::AccessibleAnnouncementPriority::High);
+                gtk::AccessibleInvalidState::True
+            }
+            None => {
+                self.entry.remove_css_class("error");
+                gtk::AccessibleInvalidState::False
+            }
+        };
+        self.entry
+            .update_state(&[accessible::State::Invalid(invalid)]);
+    }
+}
+
+pub fn delete(title: &str, delete: impl Fn() + 'static) -> adw::AlertDialog {
+    let dialog = adw::AlertDialog::builder()
+        .heading(format!("Move \"{title}\" to the Trash?"))
+        .default_response(CANCEL)
+        .close_response(CANCEL)
+        .build();
+    dialog.add_responses(&[(CANCEL, "Cancel"), (DELETE, "Move to Trash")]);
+    dialog.set_response_appearance(DELETE, adw::ResponseAppearance::Destructive);
+    dialog.connect_response(Some(DELETE), move |_, _| delete());
+    dialog
+}

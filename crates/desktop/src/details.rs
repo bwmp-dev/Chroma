@@ -111,6 +111,8 @@ pub struct ClipDetails {
     saved_audio: Option<Vec<String>>,
     /// The file is being rewritten with different audio.
     muting: bool,
+    /// The file is being moved to the Recycle Bin, which can wait on a question from Windows.
+    deleting: bool,
     rename: Option<Entity<InputState>>,
     rename_error: Option<SharedString>,
     favorite: bool,
@@ -132,6 +134,7 @@ impl ClipDetails {
             || self.photo.busy
             || self.trimming
             || self.muting
+            || self.deleting
     }
 
     pub fn new(clip: Clip, original: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
@@ -175,6 +178,7 @@ impl ClipDetails {
             playback: None,
             saved_audio: None,
             muting: false,
+            deleting: false,
             rename: None,
             rename_error: None,
             favorite: false,
@@ -273,7 +277,7 @@ impl ClipDetails {
         let Some(sources) = self.sources() else {
             return;
         };
-        if self.muting {
+        if self.muting || self.deleting {
             return;
         }
         let keep = sources.keep_after_toggle(game);
@@ -700,7 +704,7 @@ impl ClipDetails {
     }
 
     pub fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.rename.is_some() {
+        if self.rename.is_some() || self.deleting {
             return;
         }
         let title = self.clip.title().to_string();
@@ -731,6 +735,9 @@ impl ClipDetails {
     }
 
     fn commit_rename(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.deleting {
+            return;
+        }
         let Some(input) = &self.rename else {
             return;
         };
@@ -793,6 +800,9 @@ impl ClipDetails {
     }
 
     pub fn confirm_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.deleting {
+            return;
+        }
         let details = cx.entity().downgrade();
         let path = self.clip.path.clone();
         let name = self.clip.name.clone();
@@ -806,20 +816,45 @@ impl ClipDetails {
                 .ok_variant(ButtonVariant::Danger)
                 .show_cancel(true)
                 .on_ok(move |_, window, cx| {
-                    match clips::move_to_recycle_bin(&path) {
-                        Ok(()) => {
-                            let _ = details.update(cx, |_, cx| {
-                                cx.emit(DetailsEvent::LibraryChanged(None));
-                            });
-                        }
-                        Err(e) => window.push_notification(
-                            Notification::error(format!("Couldn't delete the capture: {e}")),
-                            cx,
-                        ),
-                    }
+                    let _ = details.update(cx, |this, cx| this.delete(path.clone(), window, cx));
                     true
                 })
         });
+    }
+
+    fn delete(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.deleting {
+            return;
+        }
+        // The player holds the file open.
+        if let Some(playback) = self.playback.take() {
+            self.position = playback.time;
+            self.resync_scrub = true;
+        }
+        self.deleting = true;
+        cx.notify();
+        // Windows may ask about a file it can't recycle, which must not block this thread.
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { clips::move_to_recycle_bin(&path) })
+                .await;
+            match result {
+                Ok(()) => this.update(cx, |_, cx| cx.emit(DetailsEvent::LibraryChanged(None))),
+                Err(e) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.deleting = false;
+                        cx.notify();
+                    });
+                    cx.update(|window, cx| {
+                        window.push_notification(
+                            Notification::error(format!("Couldn't delete the capture: {e}")),
+                            cx,
+                        );
+                    })
+                }
+            }
+        })
+        .detach();
     }
 
     fn render_player_controls(&self, cx: &mut Context<Self>) -> AnyElement {

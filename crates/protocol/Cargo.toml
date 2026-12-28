@@ -11,3 +11,6 @@ bytemuck = "1"
 
 [target.'cfg(not(windows))'.dependencies]
 dirs = "6"
+
+[dev-dependencies]
+tempfile = "3"

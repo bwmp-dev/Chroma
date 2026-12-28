@@ -8,22 +8,8 @@ use gpui::{
     Pixels,
 };
 use image::{DynamicImage, RgbaImage};
+use library::thumbnail::decode_photo;
 use std::{cell::Cell, io::Cursor, rc::Rc};
-
-fn decode(path: &Path) -> anyhow::Result<RgbaImage> {
-    let mut reader = image::ImageReader::open(path)?;
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(256 * 1024 * 1024);
-    limits.max_image_width = Some(32768);
-    limits.max_image_height = Some(32768);
-    reader.limits(limits);
-    Ok(reader.decode()?.into_rgba8())
-}
-
-pub(crate) fn thumbnail(path: &Path, width: u32) -> anyhow::Result<Arc<RenderImage>> {
-    let img = DynamicImage::ImageRgba8(decode(path)?);
-    Ok(render_image(img.thumbnail(width, width).into_rgba8()))
-}
 
 fn render_image(mut image: RgbaImage) -> Arc<RenderImage> {
     for p in image.pixels_mut() {
@@ -272,7 +258,7 @@ impl ClipDetails {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    let image = DynamicImage::ImageRgba8(decode(&path)?);
+                    let image = DynamicImage::ImageRgba8(decode_photo(&path)?);
                     let preview = (image.width() > 1280 || image.height() > 900)
                         .then(|| image.thumbnail(1280, 900).into_rgba8());
                     anyhow::Ok((image.into_rgba8(), preview))

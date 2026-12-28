@@ -1,0 +1,74 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Chroma Native" Manufacturer="Chroma" Version="$(Version)"
+           UpgradeCode="3550B9B2-74D2-44FC-A89D-BBB01F176D91" Scope="perUser" Compressed="yes">
+    <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version of Chroma Native is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="ChromaIcon" SourceFile="$(sys.SOURCEFILEDIR)..\assets\chroma.ico" />
+    <Property Id="ARPPRODUCTICON" Value="ChromaIcon" />
+    <Property Id="CHROMAINSTALLED" Secure="yes">
+      <RegistrySearch Id="ChromaInstalled" Root="HKCU" Key="Software\Chroma\Installer" Name="Recorder" Type="raw" />
+    </Property>
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Chroma Native">
+          <Directory Id="EnglishFolder" Name="en-us" />
+          <Directory Id="LicensesFolder" Name="licenses" />
+          <Directory Id="XamlFolder" Name="Microsoft.UI.Xaml">
+            <Directory Id="XamlAssetsFolder" Name="Assets" />
+          </Directory>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <Component Id="Manager" Guid="427D1F0E-A8AB-4720-94CA-71B731DCA500">
+        <File Id="ManagerExe" Source="$(BinDir)\chroma.exe" />
+        <RegistryValue Root="HKCU" Key="Software\Chroma Native\Installer" Name="Manager" Type="integer" Value="1" KeyPath="yes" />
+        <RemoveFolder Id="RemoveXamlAssetsFolder" Directory="XamlAssetsFolder" On="uninstall" />
+        <RemoveFolder Id="RemoveXamlFolder" Directory="XamlFolder" On="uninstall" />
+        <RemoveFolder Id="RemoveLicensesFolder" Directory="LicensesFolder" On="uninstall" />
+        <RemoveFolder Id="RemoveEnglishFolder" Directory="EnglishFolder" On="uninstall" />
+        <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+        <RemoveFolder Id="RemoveProgramsFolder" Directory="ProgramsFolder" On="uninstall" />
+      </Component>
+      <Component Id="Recorder" Guid="7923C04E-B431-418E-803C-989A47727802">
+        <File Id="RecorderExe" Source="$(BinDir)\chroma-service.exe" />
+        <File Id="NotificationIcon" Source="$(BinDir)\chroma.png" />
+        <RegistryValue Root="HKCU" Key="Software\Chroma Native\Installer" Name="Recorder" Type="integer" Value="1" KeyPath="yes" />
+        <!-- Both apps' recorders share this key. While Chroma is installed the property is not empty,
+             so the name matches no key and Chroma keeps its registration. -->
+        <RemoveRegistryKey Root="HKCU" Key="Software\Classes\AppUserModelId\Chroma.Recorder[CHROMAINSTALLED]" Action="removeOnUninstall" />
+      </Component>
+      <Component Id="Overlay" Guid="2EC33BD2-E0A4-4999-9070-5F65C567F01A">
+        <File Id="OverlayExe" Source="$(BinDir)\chroma-overlay.exe" />
+        <RegistryValue Root="HKCU" Key="Software\Chroma Native\Installer" Name="Overlay" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="CommandLine" Guid="13268335-CAB7-47EF-A339-47E57DF7E2B6">
+        <File Id="ClientExe" Source="$(BinDir)\chroma-ctl.exe" />
+        <RegistryValue Root="HKCU" Key="Software\Chroma Native\Installer" Name="CommandLine" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="RuntimeFiles">
+      <Files Directory="INSTALLFOLDER" Include="$(BinDir)\*.dll" />
+      <Files Directory="INSTALLFOLDER" Include="$(BinDir)\*.pri" />
+      <Files Directory="EnglishFolder" Include="$(BinDir)\en-us\*" />
+      <Files Directory="XamlAssetsFolder" Include="$(BinDir)\Microsoft.UI.Xaml\Assets\*" />
+      <Files Directory="LicensesFolder" Include="$(BinDir)\licenses\*" />
+    </ComponentGroup>
+
+    <Component Id="StartMenuShortcut" Directory="ProgramMenuFolder" Guid="FDC91A6A-6431-4F95-96F0-FCC48F2DBCA3">
+      <Shortcut Id="ChromaShortcut" Name="Chroma Native" Description="Browse and organize clips and screenshots"
+                Target="[INSTALLFOLDER]chroma.exe" WorkingDirectory="INSTALLFOLDER" Icon="ChromaIcon" />
+      <RegistryValue Root="HKCU" Key="Software\Chroma Native\Installer" Name="Shortcut" Type="integer" Value="1" KeyPath="yes" />
+      <RemoveRegistryKey Root="HKCU" Key="Software\Chroma Native\Installer" Action="removeOnUninstall" />
+    </Component>
+
+    <Feature Id="Main">
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentGroupRef Id="RuntimeFiles" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+  </Package>
+</Wix>

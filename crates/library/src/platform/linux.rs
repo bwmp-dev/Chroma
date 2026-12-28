@@ -118,16 +118,17 @@ pub fn copy_to_clipboard(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn autostart_path() -> io::Result<PathBuf> {
+fn autostart_path(app: &str) -> io::Result<PathBuf> {
     protocol::config_path()
         .parent()
         .and_then(Path::parent)
-        .map(|path| path.join("autostart/chroma.desktop"))
+        .map(|path| path.join(format!("autostart/{}.desktop", app.to_lowercase())))
         .ok_or_else(|| io::Error::other("no configuration directory"))
 }
 
-pub fn autostart_enabled() -> bool {
-    autostart_path().is_ok_and(|path| path.is_file())
+/// Whether `app` starts at sign-in. Each app has its own entry.
+pub fn autostart_enabled(app: &str) -> bool {
+    autostart_path(app).is_ok_and(|path| path.is_file())
 }
 
 fn desktop_exec(path: &Path) -> String {
@@ -146,8 +147,8 @@ fn desktop_exec(path: &Path) -> String {
     value.replace('\\', "\\\\")
 }
 
-pub fn set_autostart(enabled: bool) -> io::Result<()> {
-    let path = autostart_path()?;
+pub fn set_autostart(app: &str, enabled: bool) -> io::Result<()> {
+    let path = autostart_path(app)?;
     if enabled {
         let image = protocol::appimage_path();
         let executable = match &image {
@@ -164,7 +165,7 @@ pub fn set_autostart(enabled: bool) -> io::Result<()> {
         std::fs::write(
             path,
             format!(
-                "[Desktop Entry]\nType=Application\nName=Chroma\nExec={}{}\nTerminal=false\n",
+                "[Desktop Entry]\nType=Application\nName={app}\nExec={}{}\nTerminal=false\n",
                 desktop_exec(&executable),
                 if image.is_some() { " --recorder" } else { "" }
             ),
@@ -179,6 +180,7 @@ pub fn set_autostart(enabled: bool) -> io::Result<()> {
 
 pub const DEFAULT_DEVICE: &str = "System default";
 pub const STARTUP_LABEL: &str = "Start at sign-in";
+pub const STARTUP_HINT: &str = "Starts Chroma in the tray at sign-in. Applies right away.";
 pub const STARTUP_DESCRIPTION: &str = "How Chroma starts when you sign in.";
 pub const NOTIFICATION_DESCRIPTION: &str = "Shows a desktop notification for each clip.";
 pub const REVEAL_LABEL: &str = "Show in file manager";
@@ -213,11 +215,14 @@ mod tests {
             let image = directory.join("Chroma test.AppImage");
             assert_eq!(protocol::appimage_path(), Some(image.clone()));
             start_recorder().unwrap();
-            set_autostart(true).unwrap();
-            let entry = std::fs::read_to_string(autostart_path().unwrap()).unwrap();
+            set_autostart("Chroma", true).unwrap();
+            let entry = autostart_path("Chroma").unwrap();
+            assert!(entry.ends_with("autostart/chroma.desktop"));
+            let entry = std::fs::read_to_string(entry).unwrap();
+            assert!(entry.contains("\nName=Chroma\n"));
             assert!(entry.contains(&format!("Exec={} --recorder\n", desktop_exec(&image))));
-            set_autostart(false).unwrap();
-            assert!(!autostart_enabled());
+            set_autostart("Chroma", false).unwrap();
+            assert!(!autostart_enabled("Chroma"));
             return;
         }
 

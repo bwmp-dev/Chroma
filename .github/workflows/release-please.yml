@@ -51,7 +51,7 @@ jobs:
           if ($LASTEXITCODE -or !$workspace.packages -or ($workspace.packages | Where-Object version -ne $version)) {
             throw 'The manifest and workspace versions must match.'
           }
-          cargo build --release --locked --workspace --bins
+          cargo build --release --locked --workspace --exclude chroma-native --bins
       - id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

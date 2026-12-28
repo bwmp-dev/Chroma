@@ -163,6 +163,7 @@ impl ClipDetails {
         self.mixer.pending
             || self.mixer.error.is_some()
             || self.muting
+            || self.deleting
             || self.exporting.is_some()
             || self.trimming
     }

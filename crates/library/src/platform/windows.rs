@@ -1,27 +1,70 @@
+use std::ffi::c_void;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND, POINT};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_HDROP;
 use windows::Win32::System::Registry::{
-    HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+    HKEY, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW,
+    RegSetKeyValueW,
 };
 use windows::Win32::UI::Shell::{
     DROPFILES, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
-    SHFILEOPSTRUCTW, SHFileOperationW,
+    FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW, SHFileOperationW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, MB_ICONERROR,
+    MB_OK, MessageBoxW, SM_CXICON, SM_CXSMICON, SendMessageW, WM_SETICON,
 };
 use windows::core::{HSTRING, PCWSTR};
 
 const RECORDER_EXE: &str = "chroma-service.exe";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_VALUE: &str = "Chroma";
+// Results of SHFileOperationW. The first is only documented, not declared.
+const DE_OPCANCELLED: i32 = 0x75;
+const ERROR_CANCELLED: i32 = 0x4c7;
+/// The icon's resource number in Chroma's executables.
+const ICON_RESOURCE: usize = 1;
+
+/// Gives a window the executable's icon, for the taskbar and Alt+Tab.
+pub fn set_window_icon(window: *mut c_void) -> io::Result<()> {
+    unsafe {
+        let module = GetModuleHandleW(None)?;
+        for (kind, metric) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
+            let size = GetSystemMetrics(metric);
+            let icon = LoadImageW(
+                Some(module.into()),
+                PCWSTR(ICON_RESOURCE as *const u16),
+                IMAGE_ICON,
+                size,
+                size,
+                LR_DEFAULTCOLOR,
+            )?;
+            // The window uses the icon until the process ends, so it is never destroyed.
+            SendMessageW(
+                HWND(window),
+                WM_SETICON,
+                Some(WPARAM(kind as usize)),
+                Some(LPARAM(icon.0 as isize)),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Shows an error in a message box and waits until it is closed.
+pub fn show_error(title: &str, text: &str) {
+    let (title, text) = (HSTRING::from(title), HSTRING::from(text));
+    unsafe { MessageBoxW(None, &text, &title, MB_OK | MB_ICONERROR) };
+}
 
 /// Explorer resolves the file's default association, so no ShellExecute binding is needed.
 pub fn open_with_default_app(path: &Path) -> io::Result<()> {
@@ -72,16 +115,29 @@ pub fn recycle(path: &Path) -> io::Result<()> {
         hwnd: HWND::default(),
         wFunc: FO_DELETE,
         pFrom: PCWSTR(from.as_ptr()),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
+        // The warning makes Windows ask before it deletes a file that can't be recycled, which
+        // FOF_NOCONFIRMATION alone would allow silently.
+        fFlags: (FOF_ALLOWUNDO
+            | FOF_NOCONFIRMATION
+            | FOF_WANTNUKEWARNING
+            | FOF_SILENT
+            | FOF_NOERRORUI)
+            .0 as u16,
         ..Default::default()
     };
     let result = unsafe { SHFileOperationW(&mut operation) };
-    if result != 0 || operation.fAnyOperationsAborted.as_bool() {
-        return Err(io::Error::other(format!(
+    recycled(result, operation.fAnyOperationsAborted.as_bool())
+}
+
+fn recycled(result: i32, aborted: bool) -> io::Result<()> {
+    match result {
+        0 if !aborted => Ok(()),
+        // Windows may also report 0 when the user or Windows itself canceled it.
+        0 | DE_OPCANCELLED | ERROR_CANCELLED => Err(io::Error::other("the deletion was canceled")),
+        _ => Err(io::Error::other(format!(
             "Windows couldn't move it to the Recycle Bin (error {result:#x})"
-        )));
+        ))),
     }
-    Ok(())
 }
 
 /// Puts the file on the clipboard the way Explorer's Copy does, so it pastes into Discord,
@@ -133,14 +189,27 @@ pub fn copy_to_clipboard(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Whether Windows starts the recorder at sign-in.
-pub fn autostart_enabled() -> bool {
+/// Whether Windows starts the recorder of `app` at sign-in. Each app has its own entry.
+pub fn autostart_enabled(app: &str) -> bool {
+    has_startup_entry(HKEY_CURRENT_USER, app)
+}
+
+pub fn set_autostart(app: &str, enabled: bool) -> io::Result<()> {
+    let command = if enabled {
+        Some(format!("\"{}\"", recorder_path()?.display()))
+    } else {
+        None
+    };
+    set_startup_entry(HKEY_CURRENT_USER, app, command.as_deref())
+}
+
+fn has_startup_entry(root: HKEY, app: &str) -> bool {
     let mut size = 0u32;
     unsafe {
         RegGetValueW(
-            HKEY_CURRENT_USER,
+            root,
             &HSTRING::from(RUN_KEY),
-            &HSTRING::from(RUN_VALUE),
+            &HSTRING::from(app),
             RRF_RT_REG_SZ,
             None,
             None,
@@ -150,15 +219,14 @@ pub fn autostart_enabled() -> bool {
     .is_ok()
 }
 
-pub fn set_autostart(enabled: bool) -> io::Result<()> {
+fn set_startup_entry(root: HKEY, app: &str, command: Option<&str>) -> io::Result<()> {
     let key = HSTRING::from(RUN_KEY);
-    let name = HSTRING::from(RUN_VALUE);
-    let result = if enabled {
-        let command = format!("\"{}\"", recorder_path()?.display());
+    let name = HSTRING::from(app);
+    let result = if let Some(command) = command {
         let data: Vec<u16> = command.encode_utf16().chain([0]).collect();
         unsafe {
             RegSetKeyValueW(
-                HKEY_CURRENT_USER,
+                root,
                 &key,
                 &name,
                 REG_SZ.0,
@@ -167,16 +235,56 @@ pub fn set_autostart(enabled: bool) -> io::Result<()> {
             )
         }
     } else {
-        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &key, &name) }
+        unsafe { RegDeleteKeyValueW(root, &key, &name) }
     };
     result.ok().map_err(io::Error::from)
 }
 
 pub const DEFAULT_DEVICE: &str = "Windows default";
 pub const STARTUP_LABEL: &str = "Start with Windows";
+pub const STARTUP_HINT: &str = "Starts Chroma in the tray at sign-in. Applies right away.";
 pub const STARTUP_DESCRIPTION: &str = "How Chroma starts with Windows.";
 pub const NOTIFICATION_DESCRIPTION: &str = "Shows a Windows notification for each clip.";
 pub const REVEAL_LABEL: &str = "Show in Explorer";
 pub fn capture_picker() -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::System::Registry::{KEY_ALL_ACCESS, RegCloseKey, RegLoadAppKeyW};
+
+    use super::*;
+
+    #[test]
+    fn a_declined_delete_is_a_failure_without_an_error_code() {
+        let text = |result, aborted| recycled(result, aborted).map_err(|e| e.to_string());
+        assert_eq!(text(0, false), Ok(()));
+        for (result, aborted) in [(0, true), (0x75, false), (0x4c7, true)] {
+            let expected = Err("the deletion was canceled".to_string());
+            assert_eq!(text(result, aborted), expected, "{result:#x}");
+        }
+        let locked = text(0x20, true).unwrap_err();
+        assert!(locked.contains("0x20"), "{locked}");
+    }
+
+    #[test]
+    fn each_app_changes_only_its_own_startup_entry() {
+        let folder = tempfile::tempdir().unwrap();
+        // A private registry file, so the user's own entries are never touched.
+        let file = HSTRING::from(folder.path().join("registry").as_path());
+        let mut root = HKEY::default();
+        unsafe { RegLoadAppKeyW(&file, &mut root, KEY_ALL_ACCESS.0, 0, None) }
+            .ok()
+            .unwrap();
+        let entries = || ["Chroma", "Chroma Native"].map(|app| has_startup_entry(root, app));
+
+        assert_eq!(entries(), [false, false]);
+        set_startup_entry(root, "Chroma", Some("a.exe")).unwrap();
+        assert_eq!(entries(), [true, false]);
+        set_startup_entry(root, "Chroma Native", Some("b.exe")).unwrap();
+        set_startup_entry(root, "Chroma", None).unwrap();
+        assert_eq!(entries(), [false, true]);
+        _ = unsafe { RegCloseKey(root) };
+    }
 }

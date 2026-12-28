@@ -29,6 +29,8 @@ use crate::meter;
 
 /// How often the microphone level meters refresh while visible.
 const METER_INTERVAL: Duration = Duration::from_millis(100);
+/// The name of this app's startup entry.
+const STARTUP_APP: &str = "Chroma";
 
 use protocol::SHORTCUT_LABELS;
 
@@ -621,7 +623,7 @@ impl SettingsPanel {
             phrases: Vec::new(),
             #[cfg(windows)]
             updates: Default::default(),
-            autostart: clips::autostart_enabled(),
+            autostart: clips::autostart_enabled(STARTUP_APP),
             setup_autostart: false,
             screenshots_only: false,
             checks: None,
@@ -1205,7 +1207,7 @@ impl SettingsPanel {
     }
 
     fn set_autostart(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        match clips::set_autostart(enabled) {
+        match clips::set_autostart(STARTUP_APP, enabled) {
             Ok(()) => self.autostart = enabled,
             Err(e) => {
                 self.message = Some(Message::Error(
@@ -1773,7 +1775,7 @@ impl SettingsPanel {
         vec![
             self.row(
                 crate::platform::STARTUP_LABEL,
-                Some("Starts Chroma in the tray at sign-in. Applies right away.".into()),
+                Some(crate::platform::STARTUP_HINT.into()),
                 Switch::new("autostart")
                     .color(cx.theme().foreground)
                     .checked(self.autostart)
