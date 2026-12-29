@@ -105,6 +105,20 @@ mod tests {
     use protocol::{Request, read_message, write_message};
     use std::io::BufReader;
 
+    /// Another test may be starting a process, which holds a copy of the released lock until it
+    /// runs its own program.
+    fn bind_released(path: &std::path::Path) -> Result<Bind> {
+        let started = std::time::Instant::now();
+        loop {
+            match bind_at(path.into()) {
+                Ok(Bind::AlreadyRunning) if started.elapsed() < Duration::from_secs(5) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                result => return result,
+            }
+        }
+    }
+
     #[test]
     fn claims_a_private_socket_and_recovers_stale_sockets_without_removing_files() {
         let directory =
@@ -137,11 +151,11 @@ mod tests {
         drop(first);
         assert!(!path.exists());
         drop(UnixListener::bind(&path).unwrap());
-        let recovered = bind_at(path.clone()).unwrap();
+        let recovered = bind_released(&path).unwrap();
         assert!(matches!(recovered, Bind::Listening(_)));
         drop(recovered);
         std::fs::write(&path, "preserve this file").unwrap();
-        assert!(bind_at(path.clone()).is_err());
+        assert!(bind_released(&path).is_err());
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "preserve this file"

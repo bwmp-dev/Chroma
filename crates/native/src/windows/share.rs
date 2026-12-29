@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, ensure};
-use chroma_overlay::upload::{Account, KEY_REJECTED, NOT_CONNECTED};
+use chroma_overlay::upload::Account;
 use library::clips;
 use library::editing::encode_for_sharing;
 use library::platform;
@@ -25,7 +25,7 @@ impl Target {
     pub fn label(self) -> String {
         match self {
             Self::Discord(megabytes) => format!("Discord · {megabytes} MB"),
-            Self::Upload => "Upload to twink.forsale".into(),
+            Self::Upload => "Upload and copy link".into(),
         }
     }
 }
@@ -80,15 +80,6 @@ pub fn copy_link(kind: &str, link: &str) -> String {
     }
 }
 
-/// Why sharing failed, without pointing to settings that this app doesn't have.
-pub fn reason(e: &anyhow::Error) -> String {
-    match e.to_string().as_str() {
-        NOT_CONNECTED => "No twink.forsale account is connected on this computer.".into(),
-        KEY_REJECTED => "twink.forsale didn't accept the connected account's key.".into(),
-        _ => format!("{e:#}"),
-    }
-}
-
 /// Where clips are uploaded to.
 trait Host {
     /// The largest file it takes, in bytes.
@@ -99,7 +90,7 @@ trait Host {
 
 impl Host for Account {
     fn available(&self) -> Result<u64> {
-        self.limits()?.available()
+        self.available()
     }
 
     fn send(&self, file: &Path) -> Result<String> {
@@ -128,7 +119,7 @@ impl Share {
                 .and_then(|account| self.upload(&account, progress))
                 .map(|link| copy_link("clip", &link)),
         };
-        shared.map_err(|e| reason(&e))
+        shared.map_err(|e| format!("{e:#}"))
     }
 
     fn source(&self) -> PathBuf {

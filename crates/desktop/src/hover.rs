@@ -1,22 +1,17 @@
 //! Silent playback of a clip on its thumbnail while the pointer rests on it.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, SyncSender};
+use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
 
 use gpui::{AppContext, Context, RenderImage, Task};
-use media::frame::{Frame, FrameReader};
+use library::preview::{HOVER_DELAY, play};
+use media::frame::Frame;
 
 use crate::app::ChromaApp;
-use crate::preview::{THUMBNAIL_WIDTH, to_image};
-
-/// Pointer rest time before playback starts, so sweeping across the grid doesn't start decoders.
-const HOVER_DELAY: Duration = Duration::from_millis(300);
-/// Previews don't need the full frame rate; fewer frames keep CPU use low.
-const PREVIEW_FPS: f64 = 30.0;
+use crate::preview::to_image;
 
 pub struct HoverPreview {
     pub path: PathBuf,
@@ -41,9 +36,14 @@ impl HoverPreview {
                 }
                 let decoder_path = path.clone();
                 let decoder_stop = stop.clone();
-                let started = thread::Builder::new()
-                    .name("hover-preview".into())
-                    .spawn(move || play(&decoder_path, duration, sender, &decoder_stop));
+                let started =
+                    thread::Builder::new()
+                        .name("hover-preview".into())
+                        .spawn(move || {
+                            play(&decoder_path, duration, &decoder_stop, |progress, frame| {
+                                sender.send((progress, frame)).is_ok()
+                            })
+                        });
                 if started.is_err() {
                     return;
                 }
@@ -82,42 +82,5 @@ impl HoverPreview {
     pub fn stop(self) -> Option<Arc<RenderImage>> {
         self.stop.store(true, Ordering::Relaxed);
         self.frame
-    }
-}
-
-/// Decodes frames in real time, skipping ahead when decoding falls behind, and loops at the end.
-fn play(path: &Path, duration: f64, sender: SyncSender<(f32, Frame)>, stop: &AtomicBool) {
-    let Ok(mut reader) = FrameReader::open(path, THUMBNAIL_WIDTH) else {
-        return;
-    };
-    let mut loop_started = Instant::now();
-    let mut next_due = 0.0f64;
-    while !stop.load(Ordering::Relaxed) {
-        let behind = loop_started.elapsed().as_secs_f64();
-        match reader.next(|t| t >= next_due.max(behind - 0.05)) {
-            Ok(Some((time, frame))) => {
-                next_due = time + 1.0 / PREVIEW_FPS;
-                let due = loop_started + Duration::from_secs_f64(time.max(0.0));
-                if let Some(wait) = due.checked_duration_since(Instant::now()) {
-                    thread::sleep(wait);
-                }
-                let progress = if duration > 0.0 {
-                    (time / duration).clamp(0.0, 1.0) as f32
-                } else {
-                    0.0
-                };
-                if stop.load(Ordering::Relaxed) || sender.send((progress, frame)).is_err() {
-                    return;
-                }
-            }
-            Ok(None) => {
-                if reader.rewind().is_err() {
-                    return;
-                }
-                loop_started = Instant::now();
-                next_due = 0.0;
-            }
-            Err(_) => return,
-        }
     }
 }

@@ -5,6 +5,7 @@ use library::session;
 use windows_reactor::*;
 
 use super::library as grid;
+use super::settings::Removal as UploadRemoval;
 use super::shell::{Message, Shell};
 
 /// The padding of WinUI's dialogs.
@@ -22,17 +23,20 @@ pub enum Dialog {
         title: String,
     },
     DeleteSelected(Removal),
+    /// Asks before moving an upload to Trash. `Shell` acts on the answer.
+    RemoveUpload(UploadRemoval),
     /// Asks before leaving a page. `Shell` acts on the answer.
     Leave(Loss),
 }
 
-/// What leaving a clip's page stops or discards.
+/// What leaving a page stops or discards.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Loss {
     Marks,
     Export,
     Upload,
     MarksAndUpload,
+    Settings,
 }
 
 #[derive(Default)]
@@ -74,6 +78,13 @@ impl Dialogs {
 
     pub fn close(&mut self) {
         self.open = false;
+    }
+
+    pub fn removal(&self) -> Option<&UploadRemoval> {
+        match &self.shown {
+            Some(Dialog::RemoveUpload(removal)) if self.open => Some(removal),
+            _ => None,
+        }
     }
 
     pub fn handle(&mut self, event: Event) -> Option<session::Event> {
@@ -145,11 +156,22 @@ impl Dialogs {
                 .is_primary_button_enabled(removal.is_ready())
                 .close_button_text("Cancel")
                 .default_button(ContentDialogButton::Close),
+            Some(Dialog::RemoveUpload(removal)) => dialog
+                .title(format!("Move \"{}\" to Trash?", removal.name))
+                .primary_button_text("Move to Trash")
+                .close_button_text("Cancel")
+                .default_button(ContentDialogButton::Close),
             Some(Dialog::Leave(loss)) => {
                 let (title, text, leave, stay) = match loss {
                     Loss::Marks => (
                         "Discard your changes?",
                         "They aren't saved yet.",
+                        "Discard",
+                        "Keep editing",
+                    ),
+                    Loss::Settings => (
+                        "Discard your changes?",
+                        "They aren't applied yet.",
                         "Discard",
                         "Keep editing",
                     ),
@@ -162,14 +184,14 @@ impl Dialogs {
                     Loss::Upload => (
                         "Leave during the upload?",
                         "The upload can't be cancelled, so the file may still be added to your \
-                         twink.forsale uploads.",
+                         uploads.",
                         "Leave",
                         "Stay",
                     ),
                     Loss::MarksAndUpload => (
                         "Leave and discard your changes?",
                         "They aren't saved yet. The upload can't be cancelled, so the file may \
-                         still be added to your twink.forsale uploads.",
+                         still be added to your uploads.",
                         "Leave",
                         "Stay",
                     ),

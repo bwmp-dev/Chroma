@@ -1,8 +1,8 @@
 $ErrorActionPreference = 'Stop'
 $manager = $env:CHROMA_MANAGER
 $folder = Split-Path -LiteralPath $manager
-if ($manager -ne (Join-Path $env:LOCALAPPDATA 'Programs\Chroma\chroma.exe') -or
-    !(Test-Path -LiteralPath 'HKCU:\Software\Chroma\Installer')) { exit 1 }
+if ($manager -ne (Join-Path $env:LOCALAPPDATA "Programs\$env:CHROMA_FOLDER\chroma.exe") -or
+    !(Test-Path -LiteralPath $env:CHROMA_KEY)) { exit 1 }
 $publisher = Get-AuthenticodeSignature -LiteralPath $manager
 if ($publisher.Status -ne 'Valid') { exit 1 }
 if (!$env:CHROMA_PACKAGE) {
@@ -15,19 +15,11 @@ function Test-Package($path) {
     $signature = Get-AuthenticodeSignature -LiteralPath $path
     if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate -or
         !(Test-ChromaPublisher $publisher.SignerCertificate $signature.SignerCertificate)) { return $false }
-    $installer = New-Object -ComObject WindowsInstaller.Installer
-    $db = $installer.OpenDatabase($path, 0)
-    $view = $db.OpenView('SELECT Property,Value FROM Property')
-    [void]$view.Execute()
-    $props = @{}
-    while ($row = $view.Fetch()) { $props[$row.StringData(1)] = $row.StringData(2) }
-    [void]$view.Close()
-    return $props.UpgradeCode -eq '{EF7EB04C-8291-4B81-8D85-0FA5FD583563}' -and
-        $props.ProductName -eq 'Chroma' -and $props.ProductVersion -eq $env:CHROMA_VERSION -and !$props.ALLUSERS
+    return Test-PackageProduct (Get-PackageProperties $path) $env:CHROMA_NAME $env:CHROMA_UPGRADE_CODE $env:CHROMA_VERSION
 }
 
 function Show-UpdateMessage($message) {
-    [void](New-Object -ComObject WScript.Shell).Popup($message, 0, 'Chroma update', 48)
+    [void](New-Object -ComObject WScript.Shell).Popup($message, 0, "$env:CHROMA_NAME update", 48)
 }
 
 $path = [IO.Path]::GetFullPath($env:CHROMA_PACKAGE)
@@ -41,8 +33,8 @@ try {
     $ui = Get-Process -Id $env:CHROMA_PID
     if ($ui.Path -ne $manager) { exit 1 }
     $recorder = $null
-    foreach ($app in (Get-Process -Name chroma,chroma-service,chroma-overlay,chroma-ctl -ErrorAction SilentlyContinue)) {
-        if ($app.Id -eq $ui.Id -or !$app.Path -or (Split-Path -LiteralPath $app.Path) -ne $folder) { continue }
+    $running = Get-Process -Name chroma,chroma-service,chroma-overlay,chroma-ctl -ErrorAction SilentlyContinue
+    foreach ($app in (Find-InstalledProcess $running $folder $ui.Id)) {
         if ($app.Name -ne 'chroma-service' -or $recorder) {
             [Console]::WriteLine('BUSY')
             exit 1
@@ -53,7 +45,7 @@ try {
     if ([Console]::ReadLine() -ne 'install') { exit 1 }
     $approved = $true
     if (!$ui.WaitForExit(15000) -or ($recorder -and !$recorder.WaitForExit(15000))) {
-        throw 'Chroma is still running.'
+        throw "$env:CHROMA_NAME is still running."
     }
     $argsMsi = '/i ' + [char]34 + $path + [char]34 + ' /passive /norestart MSIRESTARTMANAGERCONTROL=Disable'
     $msi = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\msiexec.exe') -ArgumentList $argsMsi -PassThru -Wait
@@ -63,7 +55,7 @@ try {
         throw 'Installation failed.'
     }
 } catch {
-    if ($approved) { Show-UpdateMessage 'Chroma could not finish the update. Close all Chroma processes and try again.' }
+    if ($approved) { Show-UpdateMessage "$env:CHROMA_NAME could not finish the update. Close all $env:CHROMA_NAME processes and try again." }
 } finally {
     $lock.Dispose()
     Remove-Item -LiteralPath $path -ErrorAction Continue

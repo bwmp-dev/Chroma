@@ -1009,14 +1009,9 @@ dependencies = [
  "gpui-kit-assets",
  "gpui-pre",
  "gpui-pre-platform",
- "gstreamer",
- "gstreamer-app",
  "image",
  "rfd",
- "semver",
- "serde_json",
  "tempfile",
- "ureq",
  "windows 0.61.3",
 ]
 
@@ -1036,11 +1031,17 @@ name = "chroma-library"
 version = "0.1.4"
 dependencies = [
  "anyhow",
+ "chroma-games",
  "chroma-media",
  "chroma-protocol",
  "chrono",
+ "gstreamer",
+ "gstreamer-app",
  "image",
+ "semver",
+ "serde_json",
  "tempfile",
+ "ureq",
  "url",
  "windows 0.61.3",
 ]
@@ -1061,10 +1062,11 @@ dependencies = [
 
 [[package]]
 name = "chroma-native"
-version = "0.1.4"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "arboard",
+ "chroma-games",
  "chroma-library",
  "chroma-media",
  "chroma-overlay",
@@ -1076,6 +1078,7 @@ dependencies = [
  "libadwaita",
  "raw-window-handle",
  "rfd",
+ "serde_json",
  "tempfile",
  "windows 0.62.2",
  "windows-core 0.101.0",
@@ -1091,12 +1094,14 @@ dependencies = [
  "anyhow",
  "arboard",
  "ashpd 0.13.13",
+ "base64 0.22.1",
  "chroma-protocol",
  "chrono",
  "dirs 6.0.0",
  "epaint_default_fonts",
  "image",
  "pollster 0.4.0",
+ "regex",
  "rfd",
  "serde",
  "serde_json",

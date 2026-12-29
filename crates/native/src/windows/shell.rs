@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::num::NonZeroIsize;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::thread;
 use std::time::Duration;
@@ -9,9 +9,9 @@ use std::time::Duration;
 use library::browse::{Direction, Filter};
 use library::recorder::{self, Capture, RecorderState, query_status};
 use library::session::{self, ClipAction};
-use library::{clips, platform, thumbnail};
+use library::{platform, preview, thumbnail};
 use media::player::{Player, PlayerEvent};
-use protocol::Mode;
+use protocol::{Mode, SourceChoice, WindowTarget};
 use windows_reactor::*;
 
 use super::annotate::{self, Change, Done, Output, Owner};
@@ -19,11 +19,13 @@ use super::card::CardAction;
 use super::closing;
 use super::details::{self, Details, Loaded};
 use super::dialogs::{self, Dialog, Loss};
+use super::hover;
 use super::keys::{self, Command, Focus};
 use super::library::{self as grid, Library};
 use super::mixer::{self, Mix};
-use super::settings::{self, Settings, Work};
+use super::settings::{self, Section, Settings, Step, UpdateEvent};
 use super::share::{self, Share, Target};
+use super::source::{self, Source};
 
 const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -35,6 +37,8 @@ const PANE_MIN_WINDOW: f64 = 808.0;
 /// Longer than the pane takes to close. Showing it in a wide window before then leaves it clipped
 /// to its icons.
 const PANE_CLOSE_TIME: Duration = Duration::from_millis(200);
+/// The content of a new ScrollViewer can only take the focus after its first layout.
+const LAYOUT_TIME: Duration = Duration::from_millis(50);
 pub const PAGE_MARGIN: f64 = 28.0;
 const SETTINGS_WIDTH: f64 = 1000.0;
 
@@ -78,6 +82,7 @@ impl Page {
 pub enum Action {
     StartRecorder,
     SaveClip,
+    Source,
     Screenshot,
     /// Saving a part of a clip or a screenshot with marks. The notice is about the new file, if it
     /// was saved.
@@ -130,7 +135,8 @@ impl Notices {
 
 struct Recorder {
     state: RecorderState,
-    /// Raised when the recorder is started, so a status asked for earlier is ignored.
+    /// Raised when the recorder is started or its source changed, so a status asked for earlier is
+    /// ignored.
     starts: u32,
 }
 
@@ -147,6 +153,14 @@ impl Recorder {
     fn starting(&mut self) {
         self.state = RecorderState::Connecting;
         self.starts += 1;
+    }
+
+    /// Ignores a status that was asked for before the choice changed.
+    fn set_choice(&mut self, choice: SourceChoice) {
+        if let RecorderState::Running(status) = &mut self.state {
+            status.choice = choice;
+            self.starts += 1;
+        }
     }
 
     fn last_clip(&self) -> Option<&PathBuf> {
@@ -168,14 +182,6 @@ impl Recorder {
     }
 }
 
-fn open_folder(folder: &Path) -> Result<(), String> {
-    // Explorer opens another folder instead of failing.
-    if !folder.is_dir() {
-        return Err(format!("{} doesn't exist", folder.display()));
-    }
-    clips::open_with_default_app(folder).map_err(|e| e.to_string())
-}
-
 pub struct Shell {
     page: Page,
     search: String,
@@ -183,8 +189,12 @@ pub struct Shell {
     /// Raised each time the search box should take the keyboard focus.
     searches: u32,
     recorder: Recorder,
+    source: Source,
     notices: Notices,
     saving_clip: bool,
+    /// How many copies, exports and uploads are being made.
+    outputs: u32,
+    update_timer: Option<ComponentTimer>,
     library: Library,
     /// Covers the library page while a clip is open.
     details: Details,
@@ -205,7 +215,10 @@ pub struct Shell {
     /// Kept because dropping the timer cancels it.
     status_timer: Option<ComponentTimer>,
     library_timer: Option<ComponentTimer>,
+    preview_timer: Option<ComponentTimer>,
     _config_timer: ComponentTimer,
+    focus_timer: Option<ComponentTimer>,
+    levels_timer: Option<ComponentTimer>,
     /// Set while the window is wide again but the pane may still be closing.
     widen_timer: Option<ComponentTimer>,
 }
@@ -221,12 +234,15 @@ pub enum Message {
     TogglePane,
     PaneOpen(bool),
     QueryStatus,
-    /// The state, and `Recorder::starts` when it was asked for.
-    Status(u32, RecorderState),
+    /// `Recorder::starts` when the state was asked for, the state, and the open windows.
+    Status(u32, RecorderState, Vec<WindowTarget>),
     StartRecorder,
     SaveClip,
     ClipSaved(Result<Option<String>, String>),
     Capture(Capture),
+    HoldSources(bool),
+    PickSource(SourceChoice),
+    SourceSent(Result<(), String>),
     ActionDone(Action, Result<(), String>),
     DismissNotice(Action),
     Key(Command),
@@ -244,6 +260,8 @@ pub enum Message {
     /// The user closed the window while something would be lost.
     CloseRequested,
     Settings(settings::Event),
+    /// Move the keyboard focus into the settings page that was opened.
+    FocusSettings,
 }
 
 impl Message {
@@ -266,6 +284,15 @@ impl Message {
         let cancels = editing && matches!(self, Self::Key(Command::Cancel));
         leaves && (sharing || unsaved) || cancels && unsaved
     }
+
+    /// Whether it leaves an open section of the settings.
+    fn leaves_settings(&self) -> bool {
+        match self {
+            Self::Search(_) => false,
+            Self::Key(Command::Search) | Self::Settings(settings::Event::Close) => true,
+            _ => self.leaves(false),
+        }
+    }
 }
 
 impl Component for Shell {
@@ -273,15 +300,18 @@ impl Component for Shell {
     type Message = Message;
 
     fn create(_: &(), context: &ComponentContext<Self>) -> Self {
-        context.spawn_background(|_| Message::Status(0, query_status()));
+        context.spawn_background(|_| status(0));
         let mut shell = Self {
             page: Page::Library(Filter::All),
             search: String::new(),
             search_box: ElementRef::new(),
             searches: 0,
             recorder: Recorder::default(),
+            source: Source::default(),
             notices: Notices::default(),
             saving_clip: false,
+            outputs: 0,
+            update_timer: None,
             library: Library::new(
                 context.callback(|action| Message::Library(grid::Event::Card(action))),
             ),
@@ -296,17 +326,32 @@ impl Component for Shell {
             pane_open: false,
             status_timer: None,
             library_timer: None,
+            preview_timer: None,
             _config_timer: context.set_timeout(
                 session::CONFIG_TIMEOUT,
                 session_message(session::Event::ConfigLate),
             ),
+            focus_timer: None,
+            levels_timer: None,
             widen_timer: None,
         };
         shell.update_library(grid::Event::Session(session::Event::Tick), context);
+        // Navigating after the first view would leave the library selected in the pane too.
+        if settings::is_first_run(&protocol::config_path()) {
+            shell.navigate(Page::Settings, context);
+            shell.update_settings(settings::Event::OpenSetup, context);
+        }
         shell
     }
 
     fn update(&mut self, message: Message, context: &ComponentContext<Self>) {
+        let step = self.settings.setup_step();
+        if step.is_some_and(|step| step != Step::Welcome)
+            && matches!(message, Message::Key(Command::Back | Command::Cancel))
+        {
+            self.update_settings(settings::Event::SetupBack, context);
+            return;
+        }
         let editing = self.details.is_editing();
         let unsaved = self.details.has_unsaved_marks();
         if message.asks(editing, self.details.is_sharing(), unsaved) {
@@ -323,8 +368,14 @@ impl Component for Shell {
             self.follow_leaving();
             return;
         }
+        if message.leaves_settings() && self.settings.has_pending() {
+            self.leaving = Some(Box::new(message));
+            self.follow_leaving();
+            return;
+        }
         match message {
             Message::Opened => {
+                self.update_settings(settings::Event::Update(UpdateEvent::Check), context);
                 let (ask, sender) = (Rc::clone(&self.ask), context.sender());
                 _ = context.run_window(move |window| {
                     closing::intercept(window.as_raw(), ask, move || {
@@ -366,9 +417,10 @@ impl Component for Shell {
             Message::PaneOpen(open) => self.pane_open = open && self.narrow,
             Message::QueryStatus => {
                 let starts = self.recorder.starts;
-                context.spawn_background(move |_| Message::Status(starts, query_status()));
+                context.spawn_background(move |_| status(starts));
             }
-            Message::Status(starts, state) => {
+            Message::Status(starts, state, windows) => {
+                self.source.set_windows(windows);
                 if self.recorder.apply(starts, state) {
                     self.update_library(grid::Event::Session(session::Event::Refresh), context);
                 }
@@ -400,6 +452,20 @@ impl Component for Shell {
                     Message::ActionDone(Action::Screenshot, recorder::take_screenshot(capture))
                 });
             }
+            Message::HoldSources(held) => self.source.hold(held),
+            Message::PickSource(choice) => {
+                let choice = self.source.pick(choice);
+                send_source(choice, context);
+            }
+            Message::SourceSent(result) => {
+                let (choice, next) = self.source.sent(result.is_ok());
+                if let Some(choice) = choice {
+                    self.recorder.set_choice(choice);
+                }
+                self.notices
+                    .finish(Action::Source, None, result.map(|()| None));
+                send_source(next, context);
+            }
             Message::ActionDone(action, result) => {
                 self.notices.finish(action, None, result.map(|()| None));
             }
@@ -413,6 +479,10 @@ impl Component for Shell {
                 if self.details.path().is_some() {
                     self.close_details(context);
                     self.return_to_library(context);
+                } else if self.settings.setup_step().is_some() {
+                    self.update_settings(settings::Event::SetupBack, context);
+                } else if self.settings.section().is_some() {
+                    self.update_settings(settings::Event::Close, context);
                 }
             }
             Message::Key(Command::PlayPause) => {
@@ -444,17 +514,29 @@ impl Component for Shell {
                     }
                     _ => None,
                 };
+                let removal = match &event {
+                    grid::Event::Dialog(dialogs::Event::Closed(ContentDialogResult::Primary)) => {
+                        self.library.dialogs().removal().cloned()
+                    }
+                    _ => None,
+                };
                 self.update_library(event, context);
+                if let Some(removal) = removal {
+                    let event = settings::SharingEvent::Remove(removal);
+                    self.update_settings(settings::Event::Sharing(event), context);
+                }
                 if let Some((message, ContentDialogResult::Primary)) = answer {
                     if message.leaves(false) {
                         self.update_details(details::Event::StopSharing, context);
                     }
                     self.update_details(details::Event::Discard, context);
+                    self.update_settings(settings::Event::Discard, context);
                     self.update(*message, context);
                 }
             }
             Message::Details(event) => self.update_details(event, context),
             Message::Trimmed(opened, clip, result) => {
+                self.outputs -= 1;
                 let saved = result.is_ok();
                 let (clip, result) = match result {
                     Ok((copy, seconds)) => {
@@ -470,11 +552,13 @@ impl Component for Shell {
                 }
             }
             Message::MixCopied(clip, result) => {
+                self.outputs -= 1;
                 let action = Action::Clip(ClipAction::Copy);
                 self.notices.finish(action, Some(clip), result.map(Some));
                 self.update_library(grid::Event::Session(session::Event::Refresh), context);
             }
             Message::Shared(opened, share, result) => {
+                self.outputs -= 1;
                 if !share.stop.is_stopped() {
                     let result = result.map(Some).map_err(|e| match share.target {
                         Target::Discord(_) => format!("Couldn't make a copy for Discord: {e}"),
@@ -486,6 +570,7 @@ impl Component for Shell {
                 self.update_library(grid::Event::Session(session::Event::Refresh), context);
             }
             Message::Restored(opened, clip, result) => {
+                self.outputs -= 1;
                 let size = result.as_ref().ok().copied();
                 self.notices
                     .finish(Action::Audio, Some(clip), result.map(|_| None));
@@ -493,24 +578,16 @@ impl Component for Shell {
                 self.update_library(grid::Event::Session(session::Event::Refresh), context);
             }
             Message::Finished(opened, output, clip, result) => {
+                self.outputs -= 1;
                 self.finished(opened, output, clip, result, context);
             }
             Message::CloseRequested => _ = context.close_window(),
-            Message::Settings(event) => match self.settings.handle(event) {
-                Some(Work::SaveAutostart(enabled)) => {
-                    context.spawn_background(move |_| {
-                        let result =
-                            platform::set_autostart(APP_NAME, enabled).map_err(|e| e.to_string());
-                        Message::Settings(settings::Event::AutostartSaved(result))
-                    });
+            Message::Settings(event) => self.update_settings(event, context),
+            Message::FocusSettings => {
+                if self.page == Page::Settings {
+                    _ = self.settings.focus_target().request_focus();
                 }
-                Some(Work::OpenFolder(folder)) => {
-                    context.spawn_background(move |_| {
-                        Message::Settings(settings::Event::FolderOpened(open_folder(&folder)))
-                    });
-                }
-                None => {}
-            },
+            }
         }
     }
 
@@ -547,7 +624,11 @@ impl Component for Shell {
             .preferred_height(WindowTitleBarHeight::Tall)
             .height(TITLE_BAR_HEIGHT)
             .title(APP_NAME)
-            .is_back_button_visible(self.details.path().is_some())
+            .is_back_button_visible(
+                self.details.path().is_some()
+                    || self.settings.section().is_some()
+                    || self.settings.setup_step().is_some(),
+            )
             .on_back_requested(context.callback(|()| Message::Key(Command::Back)))
             .is_pane_toggle_button_visible(narrow)
             .on_pane_toggle_requested(context.callback(|()| Message::TogglePane));
@@ -599,6 +680,8 @@ impl Component for Shell {
             );
         let focus = if self.library.dialogs().is_open() {
             Focus::Dialog
+        } else if self.settings.is_recording() {
+            Focus::Recording
         } else {
             Focus::Elsewhere
         };
@@ -617,12 +700,13 @@ impl Component for Shell {
 impl Shell {
     fn navigate(&mut self, page: Page, context: &ComponentContext<Self>) {
         self.close_details(context);
-        if page == Page::Settings && self.page != page {
-            let read = self.settings.open();
-            context.spawn_background(move |_| {
-                let enabled = platform::autostart_enabled(APP_NAME);
-                Message::Settings(settings::Event::AutostartLoaded(read, enabled))
-            });
+        self.library.stop_preview();
+        if self.page != page {
+            let event = match page {
+                Page::Settings => settings::Event::Open,
+                Page::Library(_) => settings::Event::Close,
+            };
+            self.update_settings(event, context);
         }
         self.page = page;
         self.show_library(context);
@@ -679,6 +763,53 @@ impl Shell {
         self.run_details(work, context);
     }
 
+    fn update_settings(&mut self, event: settings::Event, context: &ComponentContext<Self>) {
+        let place = |settings: &Settings| (settings.section(), settings.setup_step());
+        let before = place(&self.settings);
+        let work = self.settings.handle(event);
+        if place(&self.settings) != before {
+            self.focus_timer = Some(context.set_timeout(LAYOUT_TIME, Message::FocusSettings));
+        }
+        for work in work {
+            if let settings::Work::AskToRemove(removal) = work {
+                let dialogs = self.library.dialogs_mut();
+                dialogs.show(Dialog::RemoveUpload(removal));
+                continue;
+            }
+            if work == settings::Work::ShowLibrary {
+                self.navigate(Page::Library(Filter::All), context);
+                let work = self.library.focus_selected();
+                self.run(work, context);
+                continue;
+            }
+            if work == settings::Work::WaitForLevels {
+                let due = Message::Settings(settings::Event::LevelsDue);
+                self.levels_timer = Some(context.set_timeout(settings::LEVELS_INTERVAL, due));
+                continue;
+            }
+            if work == settings::Work::WaitToCheckForUpdate {
+                let check = settings::Event::Update(UpdateEvent::Check);
+                let check = Message::Settings(check);
+                self.update_timer = Some(context.set_timeout(settings::CHECK_INTERVAL, check));
+                continue;
+            }
+            if work == settings::Work::InstallUpdate {
+                let idle = self.page == Page::Settings
+                    && self.details.path().is_none()
+                    && self.outputs == 0
+                    && !self.saving_clip;
+                if self.settings.install_update(idle) {
+                    _ = context.close_window();
+                }
+                continue;
+            }
+            let owner = self.owner;
+            context
+                .spawn_background(move |_| Message::Settings(settings::run(work, APP_NAME, owner)));
+        }
+        self.follow_leaving();
+    }
+
     fn mark(&mut self, change: Change, context: &ComponentContext<Self>) {
         self.update_details(details::Event::Mark(change), context);
     }
@@ -693,12 +824,13 @@ impl Shell {
         let details = &self.details;
         let sharing = details.is_sharing();
         let marks = details.has_unsaved_marks();
-        self.ask.set(sharing || marks);
+        let settings = self.settings.has_pending();
+        self.ask.set(sharing || marks || settings);
         let Some(message) = &self.leaving else {
             return;
         };
         let loss = match (sharing && message.leaves(false), marks) {
-            (false, false) => None,
+            (false, false) => settings.then_some(Loss::Settings),
             (false, true) => Some(Loss::Marks),
             (true, true) => Some(Loss::MarksAndUpload),
             (true, false) if details.is_uploading() => Some(Loss::Upload),
@@ -785,9 +917,10 @@ impl Shell {
                         self.notices.0.remove(&Action::Share);
                     }
                     let owner = self.owner;
+                    self.outputs += 1;
                     context.spawn_background(move |_| {
                         let result = annotate::run(output, picture, &clip, owner);
-                        let result = result.map_err(|e| share::reason(&e));
+                        let result = result.map_err(|e| format!("{e:#}"));
                         Message::Finished(opened, output, clip, result)
                     });
                 }
@@ -814,6 +947,7 @@ impl Shell {
                     load(id, Box::new(move || details::decode_strip(&path, seconds)));
                 }
                 details::Work::Trim(opened, path, mix, range) => {
+                    self.outputs += 1;
                     context.spawn_background(move |_| {
                         let result = details::save_copy(&path, mix.as_ref(), range);
                         Message::Trimmed(opened, path, result)
@@ -842,6 +976,7 @@ impl Shell {
                     self.update_library(grid::Event::Card(CardAction::Copy(path)), context);
                 }
                 details::Work::CopyMix(path, mix) => {
+                    self.outputs += 1;
                     context.spawn_background(move |_| {
                         let result = details::copy_mix(&path, &mix);
                         Message::MixCopied(path, result)
@@ -850,6 +985,7 @@ impl Shell {
                 details::Work::Share(opened, share) => {
                     self.notices.0.remove(&Action::Share);
                     let completion = context.completion();
+                    self.outputs += 1;
                     context.spawn_background(move |_| {
                         let result = share.run(|progress| {
                             _ = completion.clone().complete_with(move || {
@@ -860,6 +996,7 @@ impl Shell {
                     });
                 }
                 details::Work::Restore(opened, path, keep) => {
+                    self.outputs += 1;
                     context.spawn_background(move |_| {
                         let result = details::restore(&path, keep.as_deref());
                         Message::Restored(opened, path, result)
@@ -893,9 +1030,8 @@ impl Shell {
                             .set_timeout(session::INTERVAL, session_message(session::Event::Tick)),
                     );
                 }
-                grid::Work::Session(session::Work::ShowFolder(folder)) => {
-                    self.settings.handle(settings::Event::FolderLoaded(folder));
-                }
+                // The settings page reads all settings itself.
+                grid::Work::Session(session::Work::ShowFolder(_)) => {}
                 grid::Work::Session(session::Work::Notify(action, path, result)) => {
                     self.notices
                         .finish(Action::Clip(action), Some(path), result);
@@ -935,6 +1071,13 @@ impl Shell {
                     let work = self.details.open(clip);
                     self.run_details(work, context);
                 }
+                grid::Work::WaitToPreview(number) => {
+                    if hover::animations_enabled() {
+                        let rested = Message::Library(grid::Event::Rested(number));
+                        self.preview_timer =
+                            Some(context.set_timeout(preview::HOVER_DELAY, rested));
+                    }
+                }
                 grid::Work::Scroll(offset) => self.library.scroll_to(offset),
             }
         }
@@ -949,10 +1092,27 @@ impl Shell {
 
     fn navigation_item(&self, key: &str, icon: Symbol) -> NavigationViewItem {
         let page = Page::from_key(key).expect("navigation keys name a page");
+        let updated = page == Page::Settings && self.settings.updates().is_available();
         NavigationViewItem::new()
             .tag(key)
             .icon(icon)
-            .content(page.title())
+            .content(if updated {
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(8.0)
+                    .children((
+                        TextBlock::new().text(page.title()),
+                        InfoBadge::new().vertical_alignment(VerticalAlignment::Center),
+                    ))
+                    .into()
+            } else {
+                View::from(page.title())
+            })
+            .automation_name(if updated {
+                "Settings, update available"
+            } else {
+                page.title()
+            })
             .is_selected(page == self.page && self.details.path().is_none())
     }
 
@@ -971,12 +1131,12 @@ impl Shell {
                 ))
                 .into();
         }
-        let row = |title: TextBlock, commands: View| {
+        let row = |heading: View, commands: View| {
             Grid::new()
                 .columns([GridLength::STAR, GridLength::Auto])
                 .min_height(36.0)
                 .children((
-                    title.text_trimming(TextTrimming::CharacterEllipsis),
+                    heading,
                     Border::new()
                         .grid_column(1)
                         .vertical_alignment(VerticalAlignment::Center)
@@ -988,14 +1148,22 @@ impl Shell {
             Page::Settings => None,
         };
         let mut header = vec![if let Some((text, commands)) = selection {
-            let text = title(&text).automation_live_setting(AutomationLiveSetting::Polite);
-            keyed("selection", row(text, page_keys(context, commands)))
+            let text = title(&text)
+                .text_trimming(TextTrimming::CharacterEllipsis)
+                .automation_live_setting(AutomationLiveSetting::Polite);
+            keyed("selection", row(text.into(), page_keys(context, commands)))
         } else {
             let commands = StackPanel::new()
                 .orientation(Orientation::Horizontal)
                 .spacing(8.0)
                 .children(self.commands(context));
-            keyed("heading", row(title(self.page.title()), commands.into()))
+            let heading = match self.page {
+                Page::Library(_) => title(self.page.title())
+                    .text_trimming(TextTrimming::CharacterEllipsis)
+                    .into(),
+                Page::Settings => settings::heading(&self.settings, context),
+            };
+            keyed("heading", row(heading, commands.into()))
         }];
         header.extend(self.info_bars(context));
         let header = StackPanel::new().spacing(16.0).keyed_children(header);
@@ -1016,18 +1184,48 @@ impl Shell {
                 ))
                 .into(),
             Page::Settings => {
-                let settings = settings::page(&self.settings, context);
-                page.children((
+                let running = !matches!(self.recorder.state, RecorderState::NotRunning);
+                let run = context.callback(Message::Key);
+                let content = page.rows([GridLength::Auto, GridLength::STAR, GridLength::Auto]);
+                let bar = settings::bar(&self.settings, running, context).map(|bar| {
+                    let bar = Border::new()
+                        .max_width(SETTINGS_WIDTH)
+                        .margin(Thickness::new(0.0, 8.0, 0.0, 16.0))
+                        .content(bar);
+                    keyed("bar", bar)
+                });
+                let section = self.settings.section();
+                let content = content.children((
                     header.max_width(SETTINGS_WIDTH),
-                    // ScrollViewer misplaces content that has a maximum width of its own.
-                    ScrollViewer::new().grid_row(1).content(
-                        Grid::new().children((Border::new()
-                            .max_width(SETTINGS_WIDTH)
-                            .padding(Thickness::new(0.0, 20.0, 0.0, PAGE_MARGIN))
-                            .content(settings),)),
-                    ),
-                ))
-                .into()
+                    // The key gives each section its own scroll position.
+                    Grid::new().grid_row(1).keyed_children([keyed(
+                        match self.settings.setup_step() {
+                            Some(step) => format!("{step:?}"),
+                            None => section.map_or("Settings", Section::title).into(),
+                        },
+                        // ScrollViewer misplaces content that has a maximum width of its own.
+                        ScrollViewer::new().content(
+                            Grid::new().children((Border::new()
+                                .max_width(SETTINGS_WIDTH)
+                                .padding(Thickness::new(0.0, 20.0, 0.0, PAGE_MARGIN))
+                                .content(settings::page(
+                                    &self.settings,
+                                    &self.recorder.state,
+                                    context,
+                                )),)),
+                        ),
+                    )]),
+                    Grid::new().grid_row(2).keyed_children(bar),
+                ));
+                let focus = if self.settings.is_recording() {
+                    Focus::Recording
+                } else {
+                    Focus::Settings
+                };
+                Border::new()
+                    .on_preview_key_down(keys::on_key(focus, move |command| run.call(command)))
+                    .content(content)
+                    .into()
             }
         }
     }
@@ -1053,6 +1251,8 @@ impl Shell {
                     ));
                 }
                 if status.capabilities.replay {
+                    let games = self.library.games();
+                    commands.push(self.source.button(&status.choice, games, context));
                     commands.push(
                         Button::new()
                             .style(ButtonStyle::Accent)
@@ -1131,6 +1331,21 @@ impl Shell {
             ));
         }
         bars
+    }
+}
+
+fn status(starts: u32) -> Message {
+    let state = query_status();
+    let windows = match &state {
+        RecorderState::Running(status) if status.capabilities.replay => source::windows(),
+        _ => Vec::new(),
+    };
+    Message::Status(starts, state, windows)
+}
+
+fn send_source(choice: Option<SourceChoice>, context: &ComponentContext<Shell>) {
+    if let Some(choice) = choice {
+        context.spawn_background(move |_| Message::SourceSent(source::send(choice)));
     }
 }
 
@@ -1241,6 +1456,29 @@ mod tests {
     }
 
     #[test]
+    fn leaving_with_pending_changes_asks_first() {
+        for message in [
+            Message::Key(Command::Back),
+            Message::Key(Command::Cancel),
+            Message::Key(Command::Settings),
+            Message::Key(Command::Search),
+            Message::Settings(settings::Event::Close),
+            Message::Navigate(Some(Page::Library(Filter::All))),
+            Message::CloseRequested,
+        ] {
+            assert!(message.leaves_settings());
+        }
+        for message in [
+            Message::Settings(settings::Event::Apply),
+            Message::Navigate(None),
+            // Typing a search stays on the page.
+            Message::Search("a".into()),
+        ] {
+            assert!(!message.leaves_settings());
+        }
+    }
+
+    #[test]
     fn a_status_from_before_the_recorder_started_is_ignored() {
         let mut recorder = Recorder::default();
         let before = recorder.starts;
@@ -1249,6 +1487,19 @@ mod tests {
         assert!(matches!(recorder.state, RecorderState::Connecting));
         recorder.apply(recorder.starts, RecorderState::NotRunning);
         assert!(matches!(recorder.state, RecorderState::NotRunning));
+    }
+
+    #[test]
+    fn a_status_from_before_the_source_changed_is_ignored() {
+        let auto = || RecorderState::Running(Box::default());
+        let mut recorder = Recorder::default();
+        recorder.apply(0, auto());
+        recorder.set_choice(SourceChoice::Monitor);
+        recorder.apply(0, auto());
+        let RecorderState::Running(status) = &recorder.state else {
+            panic!("the recorder runs");
+        };
+        assert_eq!(status.choice, SourceChoice::Monitor);
     }
 
     #[test]

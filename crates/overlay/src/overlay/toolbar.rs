@@ -57,7 +57,7 @@ impl Button {
             Undo => "Undo    Ctrl+Z",
             Export(Copy) => "Copy    Ctrl+C",
             Export(Save) => "Save PNG    Ctrl+S",
-            Export(Upload) => "Upload to twink.forsale    Ctrl+U",
+            Export(Upload) => "Upload and copy link    Ctrl+U",
             #[cfg(windows)]
             Self::CopyText => "Copy text    Ctrl+T",
             Cancel => "Cancel    Esc",

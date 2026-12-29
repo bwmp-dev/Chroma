@@ -23,6 +23,9 @@ jobs:
       created: ${{ steps.release.outputs.release_created }}
       tag: ${{ steps.release.outputs.tag_name }}
       sha: ${{ steps.release.outputs.sha }}
+      native_created: ${{ steps.release.outputs['crates/native--release_created'] }}
+      native_tag: ${{ steps.release.outputs['crates/native--tag_name'] }}
+      native_sha: ${{ steps.release.outputs['crates/native--sha'] }}
     steps:
       - id: release
         uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
@@ -48,7 +51,8 @@ jobs:
           $version = (Get-Content .release-please-manifest.json -Raw | ConvertFrom-Json).'.'
           if ($env:TAG -cne "v$version" -or $version -notmatch '^\d+\.\d+\.\d+$') { throw 'Unexpected release tag.' }
           $workspace = cargo metadata --locked --format-version 1 --no-deps | ConvertFrom-Json
-          if ($LASTEXITCODE -or !$workspace.packages -or ($workspace.packages | Where-Object version -ne $version)) {
+          $packages = $workspace.packages | Where-Object name -ne 'chroma-native'
+          if ($LASTEXITCODE -or !$packages -or ($packages | Where-Object version -ne $version)) {
             throw 'The manifest and workspace versions must match.'
           }
           cargo build --release --locked --workspace --exclude chroma-native --bins
@@ -142,5 +146,130 @@ jobs:
           set -euo pipefail
           test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
           name="Chroma-${TAG#v}-windows-x64"
+          sha256sum "$name.msi" "$name.zip" > "$name.sha256"
+          gh release upload "$TAG" "$name.msi" "$name.zip" "$name.sha256"
+
+  build-native:
+    needs: release
+    if: needs.release.outputs.native_created == 'true'
+    runs-on: windows-2025
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.build.outputs.version }}
+      binaries: ${{ steps.binaries.outputs.artifact-id }}
+      runtime: ${{ steps.runtime.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.native_sha }}
+          persist-credentials: false
+      - id: build
+        name: Check the release version and build Chroma Native
+        shell: pwsh
+        env:
+          TAG: ${{ needs.release.outputs.native_tag }}
+        run: |
+          $version = (Get-Content .release-please-manifest.json -Raw | ConvertFrom-Json).'crates/native'
+          if ($env:TAG -cne "native-v$version" -or $version -notmatch '^\d+\.\d+\.\d+$') { throw 'Unexpected release tag.' }
+          $workspace = cargo metadata --locked --format-version 1 --no-deps | ConvertFrom-Json
+          if ($LASTEXITCODE -or ($workspace.packages | Where-Object name -eq 'chroma-native').version -ne $version) {
+            throw 'The manifest and package versions must match.'
+          }
+          ./installer/stage-native.ps1 -Programs "$PWD\programs" -Runtime "$PWD\runtime"
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - id: binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-binaries
+          path: programs/*.exe
+          if-no-files-found: error
+          retention-days: 1
+      - id: runtime
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-runtime
+          path: runtime
+          if-no-files-found: error
+          retention-days: 1
+
+  sign-native-binaries:
+    needs: build-native
+    permissions:
+      id-token: write
+    uses: bwmp-dev/.github/.github/workflows/sign-windows.yml@9f59b11c9328657b7c2c44cd8968a10125b725b1
+    with:
+      artifact-id: ${{ needs.build-native.outputs.binaries }}
+
+  package-native:
+    needs: [release, build-native, sign-native-binaries]
+    runs-on: windows-2025
+    permissions:
+      contents: read
+    outputs:
+      installer: ${{ steps.installer.outputs.artifact-id }}
+      portable: ${{ steps.portable.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.native_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign-native-binaries.outputs.artifact-id }},${{ needs.build-native.outputs.runtime }}
+          merge-multiple: true
+          path: payload
+      - name: Package signed binaries
+        shell: pwsh
+        env:
+          DOTNET_ROLL_FORWARD: Major
+          VERSION: ${{ needs.build-native.outputs.version }}
+        run: |
+          $output = (New-Item -ItemType Directory -Path output).FullName
+          ./installer/package-native.ps1 -Directory (Resolve-Path payload).Path -Output $output -Version $env:VERSION
+      - id: installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-installer
+          path: output/*.msi
+          if-no-files-found: error
+          retention-days: 1
+      - id: portable
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-portable
+          path: output/*.zip
+          if-no-files-found: error
+          retention-days: 1
+
+  sign-native-installer:
+    needs: package-native
+    permissions:
+      id-token: write
+    uses: bwmp-dev/.github/.github/workflows/sign-windows.yml@9f59b11c9328657b7c2c44cd8968a10125b725b1
+    with:
+      artifact-id: ${{ needs.package-native.outputs.installer }}
+
+  attach-native:
+    needs: [release, package-native, sign-native-installer]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign-native-installer.outputs.artifact-id }},${{ needs.package-native.outputs.portable }}
+          merge-multiple: true
+          path: dist
+      - name: Attach signed Chroma Native packages to the draft
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.release.outputs.native_tag }}
+        run: |
+          set -euo pipefail
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+          name="Chroma-Native-${TAG#native-v}-windows-x64"
           sha256sum "$name.msi" "$name.zip" > "$name.sha256"
           gh release upload "$TAG" "$name.msi" "$name.zip" "$name.sha256"

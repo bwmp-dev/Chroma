@@ -1,4 +1,5 @@
 use std::rc::Rc;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use windows::Win32::Foundation::HMODULE;
@@ -90,15 +91,27 @@ impl Placement {
     }
 }
 
-struct Gpu {
+#[derive(Clone)]
+struct Device {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    chain: IDXGISwapChain2,
-    size: (u32, u32),
 }
 
-impl Gpu {
-    fn new(size: (u32, u32)) -> windows::core::Result<Self> {
+/// The device every surface draws with. Creating one takes long enough to notice.
+static DEVICE: Mutex<Option<Device>> = Mutex::new(None);
+
+impl Device {
+    /// The shared device, unless there is none yet or it's lost or being created.
+    fn ready() -> Option<Self> {
+        let device = DEVICE.try_lock().ok()?;
+        device.as_ref().filter(|device| !device.lost()).cloned()
+    }
+
+    fn create() -> windows::core::Result<Self> {
+        let mut shared = DEVICE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(device) = shared.as_ref().filter(|device| !device.lost()) {
+            return Ok(device.clone());
+        }
         let (mut device, mut context) = (None, None);
         let mut create = |driver| unsafe {
             D3D11CreateDevice(
@@ -114,8 +127,27 @@ impl Gpu {
             )
         };
         create(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| create(D3D_DRIVER_TYPE_WARP))?;
-        let device = device.expect("a created device");
-        let context = context.expect("a created device's context");
+        let device = Self {
+            device: device.expect("a created device"),
+            context: context.expect("a created device's context"),
+        };
+        *shared = Some(device.clone());
+        Ok(device)
+    }
+
+    fn lost(&self) -> bool {
+        unsafe { self.device.GetDeviceRemovedReason() }.is_err()
+    }
+}
+
+struct Gpu {
+    device: Device,
+    chain: IDXGISwapChain2,
+    size: (u32, u32),
+}
+
+impl Gpu {
+    fn new(device: Device, size: (u32, u32)) -> windows::core::Result<Self> {
         let description = DXGI_SWAP_CHAIN_DESC1 {
             Width: size.0,
             Height: size.1,
@@ -132,14 +164,17 @@ impl Gpu {
             ..Default::default()
         };
         let chain = unsafe {
-            let factory: IDXGIFactory2 = device.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()?;
+            let factory: IDXGIFactory2 = device
+                .device
+                .cast::<IDXGIDevice>()?
+                .GetAdapter()?
+                .GetParent()?;
             factory
-                .CreateSwapChainForComposition(&device, &description, None)?
+                .CreateSwapChainForComposition(&device.device, &description, None)?
                 .cast()?
         };
         Ok(Self {
             device,
-            context,
             chain,
             size,
         })
@@ -167,7 +202,7 @@ impl Gpu {
                 self.size = size;
             }
             let buffer: ID3D11Texture2D = self.chain.GetBuffer(0)?;
-            self.context.UpdateSubresource(
+            self.device.context.UpdateSubresource(
                 &buffer,
                 0,
                 None,
@@ -182,10 +217,6 @@ impl Gpu {
         }
     }
 
-    fn lost(&self) -> bool {
-        unsafe { self.device.GetDeviceRemovedReason() }.is_err()
-    }
-
     fn attach(&self, panel: &ElementRef<SwapChainPanel>) {
         // windows-reactor uses another version of windows-core, so the reference changes hands as
         // a plain pointer.
@@ -197,6 +228,8 @@ impl Gpu {
 #[derive(Clone)]
 pub struct SurfaceInput {
     pub image: Option<Rc<Bgra>>,
+    /// Stretch the image over the whole area, for one that has almost its shape.
+    pub fill: bool,
     /// What assistive technology calls the picture.
     pub name: String,
 }
@@ -204,6 +237,7 @@ pub struct SurfaceInput {
 impl PartialEq for SurfaceInput {
     fn eq(&self, other: &Self) -> bool {
         self.name == other.name
+            && self.fill == other.fill
             && match (&self.image, &other.image) {
                 (Some(a), Some(b)) => Rc::ptr_eq(a, b),
                 (None, None) => true,
@@ -214,6 +248,8 @@ impl PartialEq for SurfaceInput {
 
 pub enum Message {
     Panel(SwapChainPanelEvent),
+    /// Whether creating the shared device succeeded.
+    Device(bool),
     Check,
 }
 
@@ -223,12 +259,15 @@ pub struct Surface {
     binding: Option<SwapChainPanelBinding>,
     area: (f64, f64),
     image: Option<Rc<Bgra>>,
+    fill: bool,
     gpu: Option<Gpu>,
+    /// The shared device was asked for. After a failure the next check asks again.
+    asked: bool,
     check: ComponentTimer,
 }
 
 impl Surface {
-    fn draw(&mut self) {
+    fn draw(&mut self, context: &ComponentContext<Self>) {
         let Some(image) = self.image.clone() else {
             if self.gpu.take().is_some() {
                 _ = self.panel.request_clear_swap_chain(|_| {});
@@ -236,12 +275,23 @@ impl Surface {
             return;
         };
         let size = (image.width, image.height);
-        let Some(placement) = fit(size, self.area).filter(|_| self.binding.is_some()) else {
+        let Some(mut placement) = fit(size, self.area).filter(|_| self.binding.is_some()) else {
             return;
         };
+        if self.fill {
+            (placement.x, placement.y) = (0.0, 0.0);
+            (placement.width, placement.height) = self.area;
+        }
         // A device that fails is dropped, and the next image or check tries a new one.
         if self.gpu.is_none() {
-            self.gpu = Gpu::new(size).ok();
+            let Some(device) = Device::ready() else {
+                if !self.asked {
+                    self.asked = true;
+                    context.spawn_background(|_| Message::Device(Device::create().is_ok()));
+                }
+                return;
+            };
+            self.gpu = Gpu::new(device, size).ok();
             if let Some(gpu) = &self.gpu {
                 gpu.attach(&self.panel);
             }
@@ -264,14 +314,17 @@ impl Component for Surface {
             binding: None,
             area: (0.0, 0.0),
             image: input.image.clone(),
+            fill: input.fill,
             gpu: None,
+            asked: false,
             check: context.set_local_timeout(CHECK_INTERVAL, || Message::Check),
         }
     }
 
-    fn input_changed(&mut self, input: &SurfaceInput, _: &ComponentContext<Self>) {
+    fn input_changed(&mut self, input: &SurfaceInput, context: &ComponentContext<Self>) {
         self.image = input.image.clone();
-        self.draw();
+        self.fill = input.fill;
+        self.draw(context);
     }
 
     fn update(&mut self, message: Message, context: &ComponentContext<Self>) {
@@ -286,13 +339,20 @@ impl Component for Surface {
                 if self.binding.replace(binding) != Some(binding) {
                     self.gpu = None;
                 }
-                self.draw();
+                self.draw(context);
             }
             Message::Panel(SwapChainPanelEvent::Rendering) => {}
+            Message::Device(created) => {
+                if created {
+                    self.asked = false;
+                    self.draw(context);
+                }
+            }
             Message::Check => {
-                if self.gpu.as_ref().is_none_or(Gpu::lost) {
+                self.asked = false;
+                if self.gpu.as_ref().is_none_or(|gpu| gpu.device.lost()) {
                     self.gpu = None;
-                    self.draw();
+                    self.draw(context);
                 }
                 self.check = context.set_local_timeout(CHECK_INTERVAL, || Message::Check);
             }

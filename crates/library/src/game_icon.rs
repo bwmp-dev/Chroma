@@ -1,7 +1,9 @@
-use gpui::RenderImage;
-use std::{path::PathBuf, sync::Arc};
+use std::path::PathBuf;
 
-pub(super) fn load(art: Option<PathBuf>, binary: Option<PathBuf>) -> Option<Arc<RenderImage>> {
+use image::RgbaImage;
+
+/// A small picture of a game from its artwork, or else from its program file.
+pub fn load(art: Option<PathBuf>, binary: Option<PathBuf>) -> Option<RgbaImage> {
     if let Some(path) = art
         && std::fs::metadata(&path).is_ok_and(|m| m.len() <= 4 * 1024 * 1024)
         && let Ok(mut reader) = image::ImageReader::open(path)
@@ -11,11 +13,7 @@ pub(super) fn load(art: Option<PathBuf>, binary: Option<PathBuf>) -> Option<Arc<
         limits.max_image_height = Some(2048);
         reader.limits(limits);
         if let Ok(img) = reader.decode() {
-            let mut bgra = img.thumbnail(48, 48).into_rgba8();
-            for p in bgra.pixels_mut() {
-                p.0.swap(0, 2)
-            }
-            return Some(Arc::new(RenderImage::new([image::Frame::new(bgra)])));
+            return Some(img.thumbnail(48, 48).into_rgba8());
         }
     }
     #[cfg(windows)]
@@ -28,7 +26,7 @@ pub(super) fn load(art: Option<PathBuf>, binary: Option<PathBuf>) -> Option<Arc<
 }
 
 #[cfg(windows)]
-fn native(path: PathBuf) -> Option<Arc<RenderImage>> {
+fn native(path: PathBuf) -> Option<RgbaImage> {
     use windows::Win32::{
         Graphics::Gdi::*,
         UI::{Shell::ExtractIconExW, WindowsAndMessaging::*},
@@ -85,7 +83,10 @@ fn native(path: PathBuf) -> Option<Arc<RenderImage>> {
                         p[3] = 255
                     }
                 }
-                image::RgbaImage::from_raw(32, 32, bytes)
+                for p in bytes.as_chunks_mut::<4>().0 {
+                    p.swap(0, 2)
+                }
+                RgbaImage::from_raw(32, 32, bytes)
             } else {
                 None
             };
@@ -97,7 +98,7 @@ fn native(path: PathBuf) -> Option<Arc<RenderImage>> {
             let _ = DeleteDC(dc);
         }
         let _ = DestroyIcon(icon);
-        Some(Arc::new(RenderImage::new([image::Frame::new(frame?)])))
+        frame
     }
 }
 
@@ -107,8 +108,8 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn extracts_the_embedded_windows_icon() {
-        let exe = std::env::current_exe().unwrap();
+    fn extracts_the_icon_of_a_program() {
+        let exe = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("explorer.exe");
         assert!(load(None, Some(exe)).is_some());
     }
 

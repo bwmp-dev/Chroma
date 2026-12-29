@@ -1,17 +1,12 @@
 use super::*;
+use ::library::game_icon;
+use ::library::game_list::{Filter, Game, Kind, counts, find, merge, visible};
 use gpui::{ImageSource, ListAlignment, ListState, RenderImage, img, list};
 use gpui_component::{input::InputEvent, scroll::Scrollbar};
 use protocol::GameInfo;
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
-pub(super) struct GameRow {
-    pub(super) target: WindowTarget,
-    pub(super) id: Option<String>,
-    pub(super) ignored: bool,
-    pub(super) quality: Option<Fields>,
-    art: Option<(Option<PathBuf>, Option<PathBuf>)>,
-    icon: Option<Arc<RenderImage>>,
-}
+pub(super) type GameRow = Game<Fields, Arc<RenderImage>>;
 
 pub(super) struct Fields {
     pub(super) fps: Entity<InputState>,
@@ -31,104 +26,51 @@ impl Fields {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Kind {
-    Custom,
-    Manual,
-    Ignored,
-    Detected,
-}
-
-impl GameRow {
-    fn kind(&self) -> Kind {
-        if self.ignored {
-            Kind::Ignored
-        } else if self.quality.is_some() {
-            Kind::Custom
-        } else if self.id.is_none() {
-            Kind::Manual
-        } else {
-            Kind::Detected
-        }
-    }
-
-    pub(super) fn new(
-        target: WindowTarget,
-        id: Option<String>,
-        ignored: bool,
-        window: &mut Window,
-        cx: &mut Context<SettingsPanel>,
-    ) -> Self {
-        let quality = target.quality.map(|q| Fields::new(q, window, cx));
-        Self {
-            target,
-            id,
-            ignored,
-            quality,
-            art: None,
-            icon: None,
-        }
-    }
-
-    pub(super) fn use_window_icon(&mut self, binary: Option<PathBuf>) {
-        if self.art.is_none() && self.icon.is_none() && binary.is_some() {
-            self.art = Some((None, binary));
-        }
-    }
-
-    fn has_error(&self, message: &str) -> bool {
-        ["Game frame rate", "Game bitrate", "Game output height"]
-            .iter()
-            .any(|label| message.starts_with(&format!("{label} for {} must ", self.target.title)))
-    }
-
-    fn status(&self, cx: &App) -> String {
-        if self.ignored {
-            return "Ignored".into();
-        }
-        if let Some(q) = &self.quality {
-            let resolution = q
-                .output_height
-                .map_or_else(|| "Native".to_string(), |h| format!("{h}p"));
-            return format!(
-                "{resolution} · {} fps · {} kbps",
-                q.fps.read(cx).value(),
-                q.bitrate_kbps.read(cx).value()
-            );
-        }
-        if self.id.is_none() {
-            "Added by you".into()
-        } else {
-            String::new()
-        }
+pub(super) fn game_row(
+    target: WindowTarget,
+    id: Option<String>,
+    ignored: bool,
+    window: &mut Window,
+    cx: &mut Context<SettingsPanel>,
+) -> GameRow {
+    let quality = target.quality.map(|q| Fields::new(q, window, cx));
+    GameRow {
+        target,
+        id,
+        ignored,
+        quality,
+        art: None,
+        icon: None,
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Filter {
-    All,
-    Custom,
-    Ignored,
+fn load_icon(art: Option<PathBuf>, binary: Option<PathBuf>) -> Option<Arc<RenderImage>> {
+    let mut bgra = game_icon::load(art, binary)?;
+    for p in bgra.pixels_mut() {
+        p.0.swap(0, 2)
+    }
+    Some(Arc::new(RenderImage::new([image::Frame::new(bgra)])))
 }
 
-fn visible_rows(games: &[GameRow], filter: Filter, query: &str) -> Arc<[usize]> {
-    let mut indices: Vec<_> = games
-        .iter()
-        .enumerate()
-        .filter(|(_, g)| match filter {
-            Filter::All => true,
-            Filter::Custom => g.kind() == Kind::Custom,
-            Filter::Ignored => g.kind() == Kind::Ignored,
-        })
-        .filter(|(_, g)| {
-            query.is_empty()
-                || g.target.title.to_lowercase().contains(query)
-                || g.target.executable.to_lowercase().contains(query)
-        })
-        .map(|(i, _)| i)
-        .collect();
-    indices.sort_by_cached_key(|&i| (games[i].kind(), games[i].target.title.to_lowercase()));
-    indices.into()
+fn status(game: &GameRow, cx: &App) -> String {
+    if game.ignored {
+        return "Ignored".into();
+    }
+    if let Some(q) = &game.quality {
+        let resolution = q
+            .output_height
+            .map_or_else(|| "Native".to_string(), |h| format!("{h}p"));
+        return format!(
+            "{resolution} · {} fps · {} kbps",
+            q.fps.read(cx).value(),
+            q.bitrate_kbps.read(cx).value()
+        );
+    }
+    if game.id.is_none() {
+        "Added by you".into()
+    } else {
+        String::new()
+    }
 }
 
 pub(super) struct Library {
@@ -218,32 +160,14 @@ impl SettingsPanel {
         self.library.generation += 1;
         let generation = self.library.generation;
         cx.spawn_in(window, async move |this, cx| {
-            let (found, note) = cx
-                .background_spawn(async {
-                    match protocol::send(&Request::ListGames) {
-                        Ok(Response::Games(games)) => (games, None),
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                            ) =>
-                        {
-                            (games::Catalog::discover().entries(), None)
-                        }
-                        _ => (
-                            games::Catalog::discover().entries(),
-                            Some("Recorder unavailable. Showing locally installed games.".into()),
-                        ),
-                    }
-                })
-                .await;
+            let (found, note) = cx.background_spawn(async { find() }).await;
             this.update_in(cx, |panel, window, cx| {
                 if generation != panel.library.generation {
                     return;
                 }
                 panel.library.scanning = false;
-                panel.library.note = note;
-                panel.merge_games(found, window, cx);
+                panel.library.note = note.map(Into::into);
+                panel.merge_games(found);
                 panel.rebuild_capture_choices(window, cx);
                 cx.notify()
             })
@@ -251,61 +175,13 @@ impl SettingsPanel {
         .detach()
     }
 
-    fn merge_games(&mut self, found: Vec<GameInfo>, window: &mut Window, cx: &mut Context<Self>) {
-        let ids: std::collections::HashSet<_> = found.iter().map(|g| g.id.as_str()).collect();
+    fn merge_games(&mut self, found: Vec<GameInfo>) {
         let selected = self
             .library
             .expanded
             .and_then(|i| self.games.get(i))
             .map(|g| (g.id.clone(), g.target.clone()));
-        self.games.retain(|row| {
-            row.kind() != Kind::Detected || row.id.as_deref().is_some_and(|id| ids.contains(id))
-        });
-        let mut index: std::collections::HashMap<_, _> = self
-            .games
-            .iter()
-            .enumerate()
-            .filter_map(|(i, r)| Some((r.id.clone()?, i)))
-            .collect();
-        let manual_entries: Vec<_> = self
-            .games
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| row.id.is_none())
-            .map(|(ix, _)| ix)
-            .collect();
-        for info in found {
-            let exe = info.executable().to_owned();
-            let manual = manual_entries
-                .iter()
-                .copied()
-                .find(|&i| games::manual_match(&self.games[i].target, &exe, &info.title));
-            let ix = if let Some(i) = index.get(&info.id).copied().or(manual) {
-                i
-            } else {
-                let i = self.games.len();
-                index.insert(info.id.clone(), i);
-                self.games.push(GameRow::new(
-                    WindowTarget {
-                        title: info.title,
-                        executable: exe.clone(),
-                        quality: None,
-                    },
-                    Some(info.id),
-                    false,
-                    window,
-                    cx,
-                ));
-                i
-            };
-            let game = &mut self.games[ix];
-            if game.id.is_some() {
-                game.target.executable = exe
-            }
-            if game.icon.is_none() {
-                game.art = Some((info.artwork, info.binary))
-            }
-        }
+        merge(&mut self.games, found);
         self.library.expanded = selected.and_then(|(id, target)| {
             self.games
                 .iter()
@@ -335,23 +211,11 @@ impl SettingsPanel {
         }
     }
 
-    fn counts(&self) -> [usize; 3] {
-        let mut counts = [self.games.len(), 0, 0];
-        for row in &self.games {
-            match row.kind() {
-                Kind::Custom => counts[1] += 1,
-                Kind::Ignored => counts[2] += 1,
-                _ => {}
-            }
-        }
-        counts
-    }
-
     pub(super) fn game_summary(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         if crate::platform::capture_picker() {
             return vec![div().text_color(cx.theme().muted_foreground).child("Choose a monitor or window from Record. Automatic game switching requires an X11 session.").into_any_element()];
         }
-        let [count, custom, ignored] = self.counts();
+        let [count, custom, ignored] = counts(&self.games);
         let summary = if self.library.scanning && count == 0 {
             "Finding installed games…".into()
         } else {
@@ -430,7 +294,7 @@ impl SettingsPanel {
                         cx.notify()
                     })),
             );
-        let counts = self.counts();
+        let counts = counts(&self.games);
         let bar = h_flex()
             .flex_none()
             .py_2()
@@ -482,7 +346,7 @@ impl SettingsPanel {
         let indices = self
             .library
             .visible
-            .get_or_insert_with(|| visible_rows(&self.games, self.library.filter, &query))
+            .get_or_insert_with(|| visible(&self.games, self.library.filter, &query).into())
             .clone();
         let first_detected = indices
             .iter()
@@ -599,7 +463,7 @@ impl SettingsPanel {
             let exe = row.target.executable.clone();
             cx.spawn(async move |this, cx| {
                 let Some(image) = cx
-                    .background_spawn(async move { super::game_icon::load(art, binary) })
+                    .background_spawn(async move { load_icon(art, binary) })
                     .await
                 else {
                     return Ok(());
@@ -628,7 +492,7 @@ impl SettingsPanel {
         } else {
             row.target.executable.clone()
         };
-        let status = row.status(cx);
+        let status = status(row, cx);
         let expanded = self.library.expanded == Some(ix);
         let icon = if let Some(icon) = &row.icon {
             img(ImageSource::Render(icon.clone()))
@@ -820,37 +684,5 @@ impl SettingsPanel {
                 ))
             })
             .into_any_element()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn changed_games_sort_first_and_search_combines_with_filters() {
-        let game = |title: &str, exe: &str, id: Option<&str>, ignored: bool| GameRow {
-            target: WindowTarget {
-                executable: exe.into(),
-                title: title.into(),
-                quality: None,
-            },
-            ignored,
-            id: id.map(String::from),
-            art: None,
-            icon: None,
-            quality: None,
-        };
-        let games = [
-            game("Beta", "engine.exe", Some("steam:2"), false),
-            game("Manual", "manual.exe", None, false),
-            game("Alpha", "alpha.exe", Some("steam:1"), false),
-            game("Hidden", "Game.exe", Some("epic:4"), true),
-        ];
-        assert_eq!(&*visible_rows(&games, Filter::All, ""), &[1, 3, 2, 0]);
-        assert_eq!(&*visible_rows(&games, Filter::Ignored, "game."), &[3]);
-        assert_eq!(&*visible_rows(&games, Filter::All, "alpha"), &[2]);
-        assert!(visible_rows(&games, Filter::Ignored, "beta").is_empty());
-        assert!(visible_rows(&games, Filter::Custom, "").is_empty());
     }
 }

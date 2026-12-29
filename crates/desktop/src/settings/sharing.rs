@@ -1,5 +1,5 @@
 use super::*;
-use chroma_overlay::upload::{Account, History, Limits, Upload};
+use chroma_overlay::upload::{Account, Connection, History, Upload};
 
 #[derive(Default)]
 pub(super) struct Sharing {
@@ -33,7 +33,7 @@ enum Action {
 }
 
 enum Outcome {
-    Connected(Limits),
+    Connected(Connection),
     Forgotten,
     Loaded(History),
     Removed(anyhow::Result<History>),
@@ -47,14 +47,14 @@ impl Action {
             Self::Connect(key) => Outcome::Connected(Account::connect(&key)?),
             Self::Import => {
                 let Some(path) = rfd::FileDialog::new()
-                    .add_filter("twink.forsale uploader", &["sxcu", "json"])
+                    .add_filter("ShareX uploader", &["sxcu", "json"])
                     .pick_file()
                 else {
                     return Ok(Outcome::Cancelled);
                 };
                 Outcome::Connected(Account::import(&path)?)
             }
-            Self::Check => Outcome::Connected(Account::current()?.limits()?),
+            Self::Check => Outcome::Connected(Account::current()?.check()?),
             Self::Forget => {
                 Account::forget()?;
                 Outcome::Forgotten
@@ -84,13 +84,20 @@ impl SettingsPanel {
                 let sharing = &mut this.sharing;
                 sharing.busy = false;
                 sharing.message = match result {
-                    Ok(Outcome::Connected(limits)) => {
+                    Ok(Outcome::Connected(connection)) => {
                         sharing.history = None;
-                        Some(Ok(format!(
-                            "Connected. {} per file, {} used.",
-                            clips::format_size(limits.max_file_size),
-                            clips::format_size(limits.storage_used)
-                        )))
+                        Some(Ok(match connection.limits {
+                            Some(limits) => format!(
+                                "Connected to {}. {} per file, {} used.",
+                                connection.name,
+                                clips::format_size(limits.max_file_size),
+                                clips::format_size(limits.storage_used)
+                            ),
+                            None => format!(
+                                "Connected to {}. The first upload shows whether it works.",
+                                connection.name
+                            ),
+                        }))
                     }
                     Ok(Outcome::Forgotten) => {
                         sharing.history = None;
@@ -132,7 +139,7 @@ impl SettingsPanel {
         let muted = cx.theme().muted_foreground;
         let mut rows = vec![
             self.row(
-                "twink.forsale",
+                "Uploads",
                 Some(SettingsSection::Sharing.description().into()),
                 Button::new("check-sharing")
                     .outline()
@@ -152,7 +159,7 @@ impl SettingsPanel {
                 .get_or_insert_with(|| {
                     cx.new(|cx| {
                         InputState::new(_window, cx)
-                            .placeholder("API key")
+                            .placeholder("twink.forsale API key")
                             .masked(true)
                     })
                 })
@@ -229,7 +236,7 @@ impl SettingsPanel {
                 div()
                     .text_sm()
                     .text_color(muted)
-                    .child("Connecting to twink.forsale...")
+                    .child("Connecting...")
                     .into_any_element(),
             );
         } else if let Some(message) = &self.sharing.message {
@@ -249,7 +256,7 @@ impl SettingsPanel {
         rows.push(
             self.row(
                 "Upload history",
-                Some("All active files on this account, including uploads from other apps.".into()),
+                Some("All active files on the connected account, including uploads from other apps. Not available for ShareX uploaders.".into()),
                 Button::new("sharing-history")
                     .outline()
                     .small()
@@ -387,7 +394,7 @@ impl SettingsPanel {
                 )
         };
         let details = if confirm {
-            "Remove from twink.forsale?".to_string()
+            "Move to Trash?".to_string()
         } else {
             format!(
                 "{}   {}",
