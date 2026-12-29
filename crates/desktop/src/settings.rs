@@ -46,7 +46,6 @@ use audio::AudioTest;
 use gpui_component::slider::{SliderEvent, SliderState};
 use protocol::{AudioLevels, AudioTarget};
 use setup::Step;
-mod game_icon;
 mod library;
 use ::library::config::{self, Choice, Field, field_for_error};
 use ::library::{game_list, meter};

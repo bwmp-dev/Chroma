@@ -10,6 +10,7 @@ protocol.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 anyhow.workspace = true
+games.workspace = true
 media.workspace = true
 arboard = "3.7"
 chroma-overlay = { path = "../overlay" }

@@ -1,9 +1,10 @@
 use super::*;
+use ::library::game_icon;
 use ::library::game_list::{Filter, Game, Kind, counts, find, merge, visible};
 use gpui::{ImageSource, ListAlignment, ListState, RenderImage, img, list};
 use gpui_component::{input::InputEvent, scroll::Scrollbar};
 use protocol::GameInfo;
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 pub(super) type GameRow = Game<Fields, Arc<RenderImage>>;
 
@@ -41,6 +42,14 @@ pub(super) fn game_row(
         art: None,
         icon: None,
     }
+}
+
+fn load_icon(art: Option<PathBuf>, binary: Option<PathBuf>) -> Option<Arc<RenderImage>> {
+    let mut bgra = game_icon::load(art, binary)?;
+    for p in bgra.pixels_mut() {
+        p.0.swap(0, 2)
+    }
+    Some(Arc::new(RenderImage::new([image::Frame::new(bgra)])))
 }
 
 fn status(game: &GameRow, cx: &App) -> String {
@@ -454,7 +463,7 @@ impl SettingsPanel {
             let exe = row.target.executable.clone();
             cx.spawn(async move |this, cx| {
                 let Some(image) = cx
-                    .background_spawn(async move { super::game_icon::load(art, binary) })
+                    .background_spawn(async move { load_icon(art, binary) })
                     .await
                 else {
                     return Ok(());

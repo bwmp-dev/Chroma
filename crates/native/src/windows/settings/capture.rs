@@ -12,7 +12,7 @@ const FRAME_RATE_GLYPH: &str = "\u{EC4A}";
 const BITRATE_GLYPH: &str = "\u{E9F5}";
 const CODEC_GLYPH: &str = "\u{E714}";
 
-fn resolution_choices(current: Option<u32>) -> Vec<Choice<Option<u32>>> {
+pub fn resolution_choices(current: Option<u32>) -> Vec<Choice<Option<u32>>> {
     let mut heights = vec![None, Some(1080), Some(720)];
     // The config file can hold another height, which must not look like one of these.
     if !heights.contains(&current) {

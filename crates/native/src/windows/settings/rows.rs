@@ -125,18 +125,21 @@ pub fn number(
     edit: fn(String) -> Edit,
     context: &ViewContext<Shell>,
 ) -> StackPanel {
+    let change = context.callback(move |text| Message::Settings(Event::Edit(edit(text))));
+    number_box(&format!("{name} in {unit}"), value, unit, change)
+}
+
+pub fn number_box(name: &str, value: &str, unit: &str, change: Callback<String>) -> StackPanel {
     StackPanel::new()
         .orientation(Orientation::Horizontal)
         .spacing(8.0)
         .children((
             TextBox::new()
-                .automation_name(format!("{name} in {unit}"))
+                .automation_name(name)
                 .width(NUMBER_WIDTH)
                 .vertical_alignment(VerticalAlignment::Center)
                 .text(value)
-                .on_text_changed(context.callback(move |text: Rc<str>| {
-                    Message::Settings(Event::Edit(edit(text.to_string())))
-                })),
+                .on_text_changed(move |text: Rc<str>| change.call(text.to_string())),
             TextBlock::new()
                 .text(unit)
                 .opacity(SECONDARY_OPACITY)
@@ -152,15 +155,25 @@ pub fn choice<T: Clone + PartialEq + 'static>(
     edit: fn(T) -> Edit,
     context: &ViewContext<Shell>,
 ) -> ComboBox {
+    let change = context.callback(move |value| Message::Settings(Event::Edit(edit(value))));
+    choice_box(name, choices, current, change)
+}
+
+pub fn choice_box<T: Clone + PartialEq + 'static>(
+    name: &str,
+    choices: Vec<Choice<T>>,
+    current: T,
+    change: Callback<T>,
+) -> ComboBox {
     let titles: Vec<_> = choices.iter().map(|choice| choice.title.clone()).collect();
     ComboBox::new()
         .automation_name(name)
         .items_source(titles)
         .selected_index(choices.iter().position(|choice| choice.value == current))
-        .on_selection_changed(context.callback(move |index: Option<usize>| {
+        .on_selection_changed(move |index: Option<usize>| {
             let picked = index.and_then(|index| choices.get(index));
             // The list also reports having no selection, which changes nothing.
             let value = picked.map_or_else(|| current.clone(), |choice| choice.value.clone());
-            Message::Settings(Event::Edit(edit(value)))
-        }))
+            change.call(value);
+        })
 }

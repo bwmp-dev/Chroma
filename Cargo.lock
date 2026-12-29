@@ -1065,6 +1065,7 @@ version = "0.1.4"
 dependencies = [
  "anyhow",
  "arboard",
+ "chroma-games",
  "chroma-library",
  "chroma-media",
  "chroma-overlay",

@@ -7,9 +7,10 @@ use std::time::Duration;
 
 use library::config::{self, Field, field_for_error};
 use library::recorder::{self, RecorderState};
-use library::{audio_test, clips, platform};
+use library::{audio_test, clips, game_list, platform};
 use protocol::{
-    AudioDevice, AudioTarget, Check, Config, OpenWindow, Request, Response, VideoCodec,
+    AudioDevice, AudioTarget, Check, Config, GameInfo, OpenWindow, Request, Response, VideoCodec,
+    WindowTarget,
 };
 use windows_reactor::*;
 
@@ -18,12 +19,14 @@ use super::shell::{CAPTION_SIZE, Message, SECONDARY_OPACITY, Shell, title};
 
 mod audio;
 mod capture;
+mod games;
 mod rows;
 mod saving;
 mod system;
 mod voice;
 
 use audio::{Levels, Probe, Test, drop_double_discord};
+use games::{GameAction, GameEdit, GameForm, GameKey, Games, IconSource, QualityText};
 use voice::{PhraseEdit, PhraseText};
 
 const CHEVRON_GLYPH: &str = "\u{E76C}";
@@ -36,6 +39,7 @@ const WARNING_GLYPH: &str = "\u{E7BA}";
 pub enum Section {
     #[default]
     Capture,
+    Games,
     Audio,
     Saving,
     Voice,
@@ -44,8 +48,9 @@ pub enum Section {
 }
 
 impl Section {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Capture,
+        Self::Games,
         Self::Audio,
         Self::Saving,
         Self::Voice,
@@ -56,6 +61,7 @@ impl Section {
     pub fn title(self) -> &'static str {
         match self {
             Self::Capture => "Capture",
+            Self::Games => "Games",
             Self::Audio => "Audio",
             Self::Saving => "Saving",
             Self::Voice => "Voice",
@@ -67,6 +73,7 @@ impl Section {
     fn description(self) -> &'static str {
         match self {
             Self::Capture => "What gets recorded, and at what quality.",
+            Self::Games => "Which games are followed, and at what quality.",
             Self::Audio => "Which sounds end up in your clips.",
             Self::Voice => "Save clips hands-free by saying a phrase.",
             Self::Saving => "How much is kept, and how you save it.",
@@ -78,6 +85,7 @@ impl Section {
     fn icon(self) -> &'static str {
         match self {
             Self::Capture => "\u{E7F4}",
+            Self::Games => "\u{E7FC}",
             Self::Audio => "\u{E767}",
             Self::Saving => "\u{EDA2}",
             Self::Voice => "\u{E720}",
@@ -95,6 +103,8 @@ pub enum Edit {
     FrameRate(String),
     Bitrate(String),
     Codec(VideoCodec),
+    AutoDetect(bool),
+    Game(GameEdit),
     ReplayLength(String),
     Shortcut(usize, String),
     Notify(bool),
@@ -139,6 +149,8 @@ impl Edit {
             Self::FrameRate(text) => config.fps = number(text, "Frame rate")?,
             Self::Bitrate(text) => config.bitrate_kbps = number(text, "Bitrate")?,
             Self::Codec(codec) => config.codec = *codec,
+            Self::AutoDetect(on) => config.auto_detect_games = *on,
+            Self::Game(edit) => edit.apply(config)?,
             Self::ReplayLength(text) => config.replay_seconds = number(text, "Replay length")?,
             Self::Shortcut(0, text) => config.hotkey = text.trim().into(),
             Self::Shortcut(index, text) => {
@@ -179,6 +191,8 @@ impl Edit {
             Self::FrameRate(text) => form.frame_rate = text,
             Self::Bitrate(text) => form.bitrate = text,
             Self::Codec(codec) => form.codec = codec,
+            Self::AutoDetect(on) => form.auto_detect = on,
+            Self::Game(edit) => edit.put(&mut form.games),
             Self::ReplayLength(text) => form.replay_length = text,
             Self::Shortcut(index, text) => form.shortcuts[index] = text,
             Self::Notify(on) => form.notify = on,
@@ -210,6 +224,7 @@ impl Edit {
     fn same_setting(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Shortcut(a, _), Self::Shortcut(b, _)) => a == b,
+            (Self::Game(a), Self::Game(b)) => a.same_setting(b),
             _ => discriminant(self) == discriminant(other),
         }
     }
@@ -221,6 +236,7 @@ impl Edit {
             | Self::FrameRate(_)
             | Self::Bitrate(_)
             | Self::Codec(_) => Section::Capture,
+            Self::AutoDetect(_) | Self::Game(_) => Section::Games,
             Self::ReplayLength(_)
             | Self::Shortcut(..)
             | Self::Notify(_)
@@ -246,6 +262,7 @@ impl Edit {
             Self::Resolution(_) => Field::Resolution,
             Self::FrameRate(_) => Field::FrameRate,
             Self::Bitrate(_) => Field::Bitrate,
+            Self::Game(_) => Field::Games,
             Self::ReplayLength(_) => Field::ReplayLength,
             Self::Shortcut(index, _) => Field::Shortcut(*index),
             Self::ClipsFolder(_) => Field::ClipsFolder,
@@ -266,6 +283,8 @@ pub struct Form {
     frame_rate: String,
     bitrate: String,
     codec: VideoCodec,
+    auto_detect: bool,
+    games: GameForm,
     replay_length: String,
     shortcuts: [String; 4],
     notify: bool,
@@ -296,6 +315,8 @@ impl From<&Config> for Form {
             frame_rate: config.fps.to_string(),
             bitrate: config.bitrate_kbps.to_string(),
             codec: config.codec,
+            auto_detect: config.auto_detect_games,
+            games: config.into(),
             replay_length: config.replay_seconds.to_string(),
             shortcuts: [config.hotkey.clone(), region, controls, active],
             notify: config.notify_on_save,
@@ -373,6 +394,9 @@ pub struct Settings {
     monitors: Vec<String>,
     microphones: Vec<AudioDevice>,
     windows: Vec<OpenWindow>,
+    /// Why the open windows aren't known.
+    windows_note: Option<String>,
+    games: Games,
     /// The latest levels, or `None` while there are none to show.
     levels: Option<Levels>,
     /// Whether the levels are being read or soon will be.
@@ -409,7 +433,11 @@ pub enum Event {
     Reload,
     MonitorsLoaded(Vec<String>),
     MicrophonesLoaded(Vec<AudioDevice>),
-    WindowsLoaded(Vec<OpenWindow>),
+    WindowsLoaded(Result<Vec<OpenWindow>, String>),
+    Game(GameAction),
+    /// The number of the scan, the games, and a note about them.
+    GamesFound(u32, Vec<GameInfo>, Option<&'static str>),
+    IconsLoaded(Vec<(GameKey, Option<EncodedImage>)>),
     RefreshAudio,
     Levels(Probe, Option<Levels>),
     LevelsDue,
@@ -447,6 +475,8 @@ pub enum Work {
     ListMonitors,
     ListMicrophones,
     ListWindows,
+    FindGames(u32),
+    LoadIcons(Vec<IconSource>),
     ReadLevels(Probe),
     /// Send `Event::LevelsDue` after `LEVELS_INTERVAL`. `Shell` does this itself.
     WaitForLevels,
@@ -462,6 +492,12 @@ impl Settings {
     pub fn handle(&mut self, event: Event) -> Vec<Work> {
         let mut work = self.update(event);
         work.extend(self.measure());
+        if self.section == Some(Section::Games)
+            && let (Some(saved), Some(form)) = (&self.saved, self.form())
+        {
+            self.games.refresh(saved, &form.games, &self.windows);
+            work.extend(self.games.next_icons().map(Work::LoadIcons));
+        }
         work
     }
 
@@ -482,6 +518,7 @@ impl Settings {
                 let mut work = self.read_config();
                 match section {
                     Section::Capture => work.push(Work::ListMonitors),
+                    Section::Games => work.extend(self.find_games()),
                     Section::Audio => work.extend([Work::ListMicrophones, Work::ListWindows]),
                     Section::Voice => work.push(Work::ListMicrophones),
                     Section::Saving | Section::Startup | Section::SystemCheck => {}
@@ -525,7 +562,17 @@ impl Settings {
             Event::Reload => return self.read_config(),
             Event::MonitorsLoaded(monitors) => self.monitors = monitors,
             Event::MicrophonesLoaded(microphones) => self.microphones = microphones,
-            Event::WindowsLoaded(windows) => self.windows = windows,
+            Event::WindowsLoaded(Ok(windows)) => {
+                self.windows = windows;
+                self.windows_note = None;
+            }
+            Event::WindowsLoaded(Err(e)) => {
+                self.windows.clear();
+                self.windows_note = Some(e);
+            }
+            Event::Game(action) => return self.act(action),
+            Event::GamesFound(scan, games, note) => self.games.found(scan, games, note),
+            Event::IconsLoaded(icons) => self.games.icons_loaded(icons),
             Event::RefreshAudio => return vec![Work::ListMicrophones, Work::ListWindows],
             Event::Levels(probe, levels) => {
                 self.levels = levels.filter(|_| self.probe() == Some(probe));
@@ -633,6 +680,114 @@ impl Settings {
         self.recording = None;
         self.levels = None;
         self.forget_test();
+        self.games.reset_view();
+    }
+
+    fn find_games(&mut self) -> [Work; 2] {
+        [Work::FindGames(self.games.scan()), Work::ListWindows]
+    }
+
+    fn act(&mut self, action: GameAction) -> Vec<Work> {
+        let Some(form) = self.form() else {
+            return Vec::new();
+        };
+        match action {
+            GameAction::Search(text) => self.games.search(text),
+            GameAction::Filter(filter) => self.games.filter(filter),
+            GameAction::Expand(key, expanded) => self.games.expand(key, expanded),
+            GameAction::ShowMore => self.games.show_more(),
+            GameAction::Refresh => return self.find_games().into(),
+            GameAction::Add(target) => {
+                self.games.reset_view();
+                self.games.expand((&target).into(), true);
+                return self.change(Edit::Game(GameEdit::Listed(target, true)), false);
+            }
+            GameAction::Remove(key) => {
+                let GameKey::Added { executable, title } = &key else {
+                    return Vec::new();
+                };
+                let target = WindowTarget {
+                    executable: executable.clone(),
+                    title: title.clone(),
+                    quality: None,
+                };
+                let quality = |edit: &Edit| matches!(edit, Edit::Game(e) if e.is_quality_of(&key));
+                self.drafts.retain(|draft| !quality(&draft.edit));
+                return self.change(Edit::Game(GameEdit::Listed(target, false)), false);
+            }
+            GameAction::Ignore(key, ignored) => return self.ignore(key, ignored),
+            GameAction::Customize(key, on) => {
+                let quality = on.then_some(QualityText {
+                    frame_rate: form.frame_rate,
+                    bitrate: form.bitrate,
+                    resolution: form.resolution,
+                });
+                if on != form.games.has_quality(&key) {
+                    return self.change_quality(key, quality);
+                }
+            }
+            GameAction::FrameRate(key, text) => {
+                return self.edit_quality(key, |quality| quality.frame_rate = text);
+            }
+            GameAction::Bitrate(key, text) => {
+                return self.edit_quality(key, |quality| quality.bitrate = text);
+            }
+            GameAction::Resolution(key, height) => {
+                return self.edit_quality(key, |quality| quality.resolution = height);
+            }
+        }
+        Vec::new()
+    }
+
+    fn edit_quality(&mut self, key: GameKey, edit: impl FnOnce(&mut QualityText)) -> Vec<Work> {
+        // A row may still report its numbers after its own quality was turned off.
+        let Some(mut quality) = self.form().and_then(|form| form.games.quality(&key)) else {
+            return Vec::new();
+        };
+        edit(&mut quality);
+        self.change_quality(key, Some(quality))
+    }
+
+    fn change_quality(&mut self, key: GameKey, quality: Option<QualityText>) -> Vec<Work> {
+        let Some(title) = self.games.title(&key) else {
+            return Vec::new();
+        };
+        let edit = GameEdit::Quality {
+            key,
+            title,
+            quality,
+        };
+        self.change(Edit::Game(edit), false)
+    }
+
+    fn ignore(&mut self, key: GameKey, ignored: bool) -> Vec<Work> {
+        let (GameKey::Found(id), Some(title)) = (&key, self.games.title(&key)) else {
+            return Vec::new();
+        };
+        // An ignored game hides its quality, so an error there couldn't be corrected.
+        if let Some(text) = self
+            .error()
+            .filter(|e| ignored && self.games.has_error(&key, e))
+        {
+            let field = Some(Field::Games);
+            self.problem = Some(Problem { field, text });
+            return Vec::new();
+        }
+        let edit = GameEdit::Ignored {
+            id: id.clone(),
+            title,
+            ignored,
+        };
+        self.games.expand(key, false);
+        self.change(Edit::Game(edit), false)
+    }
+
+    /// Why the changes can't be applied, if so.
+    fn error(&self) -> Option<String> {
+        let mut config = self.saved.clone()?;
+        let mut edits = self.drafts.iter().map(|draft| &draft.edit);
+        let result = edits.try_for_each(|edit| edit.apply(&mut config));
+        result.and_then(|()| config.validate()).err()
     }
 
     fn forget_test(&mut self) {
@@ -749,6 +904,9 @@ impl Settings {
                     let failed = self.drafts.iter_mut().filter(|draft| failed(draft));
                     failed.for_each(|draft| draft.send = false);
                     let field = field_for_error(&text);
+                    if let Some(form) = self.form().filter(|_| field == Some(Field::Games)) {
+                        self.games.show_error(&text, &form.games);
+                    }
                     self.problem = Some(Problem { field, text });
                 } else {
                     self.drafts.retain(|draft| !failed(draft));
@@ -877,9 +1035,21 @@ pub fn run(work: Work, app: &str, owner: Option<Owner>) -> Event {
             })
         }
         Work::ListWindows => Event::WindowsLoaded(match protocol::send(&Request::ListWindows) {
-            Ok(Response::Windows(windows)) => windows,
-            _ => Vec::new(),
+            Ok(Response::Windows(windows)) => Ok(windows),
+            Ok(Response::Error(e)) => Err(e),
+            Ok(other) => Err(format!("Unexpected response from the recorder: {other:?}")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Err("Start the recorder to list open apps.".into())
+            }
+            Err(e) => Err(format!("Couldn't list open apps: {e}")),
         }),
+        Work::FindGames(scan) => {
+            let (games, note) = game_list::find();
+            Event::GamesFound(scan, games, note)
+        }
+        Work::LoadIcons(icons) => {
+            Event::IconsLoaded(icons.into_iter().map(IconSource::load).collect())
+        }
         Work::ReadLevels(probe) => {
             let levels = audio::read_levels(&probe, owner);
             Event::Levels(probe, levels)
@@ -962,6 +1132,7 @@ pub fn page(settings: &Settings, recorder: &RecorderState, context: &ViewContext
     } else if let Some(form) = settings.form() {
         match section {
             Section::Capture => rows.extend(capture::rows(settings, &form, context)),
+            Section::Games => rows.extend(games::rows(settings, &form, context)),
             Section::Audio => {
                 let saved = settings
                     .saved
@@ -981,13 +1152,11 @@ pub fn page(settings: &Settings, recorder: &RecorderState, context: &ViewContext
             Section::SystemCheck => {}
         }
         if matches!(recorder, RecorderState::NotRunning) {
-            rows.push(
-                rows::caption(
-                    "The recorder isn't running. Changes to it take effect when it starts.",
-                )
-                .margin(Thickness::new(0.0, 8.0, 0.0, 0.0))
-                .into(),
-            );
+            let note = "The recorder isn't running. Changes to it take effect when it starts.";
+            let note = rows::caption(note).margin(Thickness::new(0.0, 8.0, 0.0, 0.0));
+            // Nobody would find it below a long list.
+            let end = rows.len() - usize::from(section == Section::Games);
+            rows.insert(end, note.into());
         }
     } else if let Some(e) = &settings.unreadable {
         rows.push(rows::row(
@@ -1398,6 +1567,143 @@ mod tests {
         assert!(matches!(settings.test, Test::Idle));
     }
 
+    fn app(title: &str) -> WindowTarget {
+        WindowTarget {
+            executable: format!("{title}.exe"),
+            title: title.into(),
+            quality: None,
+        }
+    }
+
+    fn games() -> (Settings, GameKey) {
+        let mut settings = showing(Section::Games);
+        let game = GameInfo {
+            id: "steam:1".into(),
+            title: "One".into(),
+            binary: None,
+            artwork: None,
+        };
+        settings.handle(Event::GamesFound(1, vec![game], None));
+        (settings, GameKey::Found("steam:1".into()))
+    }
+
+    fn act(settings: &mut Settings, action: GameAction) {
+        assert!(saves(settings.handle(Event::Game(action))).is_empty());
+    }
+
+    fn apply(settings: &mut Settings) -> Config {
+        assert_eq!(saves(settings.handle(Event::Apply)).len(), 1);
+        settings.handle(saved(settings));
+        assert!(!settings.has_pending());
+        settings.saved.clone().unwrap()
+    }
+
+    #[test]
+    fn an_added_game_is_not_added_twice() {
+        let (mut settings, _) = games();
+        act(&mut settings, GameAction::Add(app("mine")));
+        act(&mut settings, GameAction::Add(app("mine")));
+        assert!(settings.consequence(true).contains("empties"));
+        assert_eq!(apply(&mut settings).games, [app("mine")]);
+        act(&mut settings, GameAction::Add(app("mine")));
+        assert!(!settings.has_pending());
+
+        // Meanwhile it was added elsewhere.
+        let mut config = settings.saved.clone().unwrap();
+        let add = Edit::Game(GameEdit::Listed(app("MINE"), true));
+        add.apply(&mut config).unwrap();
+        assert_eq!(config.games.len(), 1);
+    }
+
+    #[test]
+    fn removing_a_new_game_leaves_no_change() {
+        let (mut settings, _) = games();
+        let key = GameKey::from(&app("mine"));
+        act(&mut settings, GameAction::Add(app("mine")));
+        act(&mut settings, GameAction::Customize(key.clone(), true));
+        act(
+            &mut settings,
+            GameAction::FrameRate(key.clone(), "x".into()),
+        );
+        act(&mut settings, GameAction::Remove(key));
+        assert!(!settings.has_pending());
+    }
+
+    #[test]
+    fn ignoring_keeps_custom_quality() {
+        let (mut settings, key) = games();
+        act(&mut settings, GameAction::Customize(key.clone(), true));
+        act(
+            &mut settings,
+            GameAction::FrameRate(key.clone(), "30".into()),
+        );
+        act(&mut settings, GameAction::Ignore(key.clone(), true));
+        let config = apply(&mut settings);
+        assert!(config.game_rules[0].ignored);
+        assert_eq!(config.game_rules[0].quality.unwrap().fps, 30);
+        act(&mut settings, GameAction::Ignore(key, false));
+        let config = apply(&mut settings);
+        assert_eq!(config.game_rules[0].quality.unwrap().fps, 30);
+    }
+
+    #[test]
+    fn a_game_with_an_invalid_quality_is_not_ignored() {
+        let (mut settings, key) = games();
+        act(&mut settings, GameAction::Customize(key.clone(), true));
+        act(
+            &mut settings,
+            GameAction::FrameRate(key.clone(), "9999".into()),
+        );
+        act(&mut settings, GameAction::Ignore(key.clone(), true));
+        assert!(settings.problem(Field::Games).is_some());
+        act(
+            &mut settings,
+            GameAction::FrameRate(key.clone(), "30".into()),
+        );
+        assert!(settings.problem(Field::Games).is_none());
+        act(&mut settings, GameAction::Ignore(key, true));
+        assert!(apply(&mut settings).game_rules[0].ignored);
+    }
+
+    #[test]
+    fn an_invalid_quality_opens_its_game() {
+        let (mut settings, key) = games();
+        act(&mut settings, GameAction::Customize(key.clone(), true));
+        act(
+            &mut settings,
+            GameAction::Bitrate(key.clone(), "lots".into()),
+        );
+        act(&mut settings, GameAction::Search("other".into()));
+        act(&mut settings, GameAction::Expand(key.clone(), false));
+        settings.handle(Event::Apply);
+        let error = settings.error().unwrap();
+        settings.handle(Event::Saved(Err(error.clone())));
+        assert_eq!(settings.problem(Field::Games), Some(error.as_str()));
+        assert!(settings.games.shows(&key));
+        assert!(settings.has_pending());
+    }
+
+    #[test]
+    fn a_hidden_number_box_changes_nothing() {
+        let (mut settings, key) = games();
+        act(
+            &mut settings,
+            GameAction::FrameRate(key.clone(), "30".into()),
+        );
+        act(&mut settings, GameAction::Customize(key, false));
+        assert!(!settings.has_pending());
+    }
+
+    #[test]
+    fn an_older_scan_is_ignored() {
+        let (mut settings, key) = games();
+        act(&mut settings, GameAction::Refresh);
+        settings.handle(Event::GamesFound(1, Vec::new(), None));
+        assert!(settings.games.title(&key).is_some());
+        settings.handle(Event::GamesFound(2, Vec::new(), None));
+        assert!(settings.games.title(&key).is_none());
+    }
+
     #[test]
     fn typed_phrases_wait_but_voice_options_apply_at_once() {
         let mut settings = showing(Section::Voice);
@@ -1487,6 +1793,25 @@ mod tests {
                 phrase: "big clip".into(),
                 seconds: "20".into(),
             }]),
+            Edit::AutoDetect(false),
+            Edit::Game(GameEdit::Listed(app("mine"), true)),
+            Edit::Game(GameEdit::Ignored {
+                id: "steam:1".into(),
+                title: "One".into(),
+                ignored: true,
+            }),
+            Edit::Game(GameEdit::Quality {
+                key: GameKey::Found("steam:1".into()),
+                title: "One".into(),
+                quality: Some(
+                    protocol::Quality {
+                        fps: 30,
+                        bitrate_kbps: 9000,
+                        output_height: None,
+                    }
+                    .into(),
+                ),
+            }),
         ] {
             let mut config = Config::default();
             let mut form = Form::from(&config);
