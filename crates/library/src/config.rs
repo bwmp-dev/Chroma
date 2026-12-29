@@ -2,7 +2,8 @@ use std::io;
 use std::path::Path;
 
 use protocol::{
-    AudioDevice, AudioTarget, Config, OpenWindow, Request, Response, SHORTCUT_LABELS, VideoCodec,
+    AudioDevice, AudioLevel, AudioState, AudioTarget, Config, OpenWindow, Request, Response,
+    SHORTCUT_LABELS, VideoCodec,
 };
 
 type Send<'a> = &'a dyn Fn(&Request) -> io::Result<Response>;
@@ -259,6 +260,37 @@ pub fn audio_choices(windows: &[OpenWindow], saved: &AudioTarget) -> Vec<Choice<
     .chain(only)
     .chain(except)
     .collect()
+}
+
+pub fn audio_source_hint(source: &AudioTarget) -> &'static str {
+    match source {
+        AudioTarget::Desktop => "Records everything on the default output.",
+        AudioTarget::Game => "Follows the captured window. Silent during monitor capture.",
+        AudioTarget::Include(_) => "Only this app and its child processes are recorded.",
+        AudioTarget::Exclude(_) => {
+            "Excludes one process tree. Waits for a single matching app to be running."
+        }
+    }
+}
+
+pub fn audio_volume_label(source: &AudioTarget) -> &'static str {
+    match source {
+        AudioTarget::Game => "Game volume",
+        AudioTarget::Include(_) => "App volume",
+        _ => "System volume",
+    }
+}
+
+/// What the recorder reports about one of its audio sources.
+pub fn level_text(level: Option<AudioLevel>, muted: bool) -> &'static str {
+    match level.map(|level| level.state) {
+        Some(AudioState::Unavailable) => "Unavailable",
+        Some(AudioState::Waiting) => "Waiting for app",
+        _ if muted => "Muted",
+        Some(AudioState::Silent) => "No signal",
+        Some(AudioState::Active) => "Recording",
+        None => "Recorder idle",
+    }
 }
 
 pub fn codec_hint(codec: VideoCodec) -> &'static str {

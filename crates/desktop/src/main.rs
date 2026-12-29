@@ -3,8 +3,6 @@
 mod app;
 mod details;
 mod hover;
-#[cfg_attr(target_os = "linux", path = "platform/meter.rs")]
-mod meter;
 mod preview;
 mod settings;
 #[cfg(windows)]

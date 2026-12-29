@@ -201,6 +201,7 @@ pub struct Shell {
     library_timer: Option<ComponentTimer>,
     _config_timer: ComponentTimer,
     focus_timer: Option<ComponentTimer>,
+    levels_timer: Option<ComponentTimer>,
     /// Set while the window is wide again but the pane may still be closing.
     widen_timer: Option<ComponentTimer>,
 }
@@ -307,6 +308,7 @@ impl Component for Shell {
                 session_message(session::Event::ConfigLate),
             ),
             focus_timer: None,
+            levels_timer: None,
             widen_timer: None,
         };
         shell.update_library(grid::Event::Session(session::Event::Tick), context);
@@ -696,6 +698,11 @@ impl Shell {
             self.focus_timer = Some(context.set_timeout(LAYOUT_TIME, Message::FocusSettings));
         }
         for work in work {
+            if work == settings::Work::WaitForLevels {
+                let due = Message::Settings(settings::Event::LevelsDue);
+                self.levels_timer = Some(context.set_timeout(settings::LEVELS_INTERVAL, due));
+                continue;
+            }
             let owner = self.owner;
             context
                 .spawn_background(move |_| Message::Settings(settings::run(work, APP_NAME, owner)));
@@ -1041,7 +1048,11 @@ impl Shell {
                             Grid::new().children((Border::new()
                                 .max_width(SETTINGS_WIDTH)
                                 .padding(Thickness::new(0.0, 20.0, 0.0, PAGE_MARGIN))
-                                .content(settings::page(&self.settings, running, context)),)),
+                                .content(settings::page(
+                                    &self.settings,
+                                    &self.recorder.state,
+                                    context,
+                                )),)),
                         ),
                     )]),
                     Grid::new().grid_row(2).keyed_children(bar),

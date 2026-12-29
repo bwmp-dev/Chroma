@@ -25,7 +25,6 @@ use protocol::{
 };
 
 use crate::clips;
-use crate::meter;
 
 /// How often the microphone level meters refresh while visible.
 const METER_INTERVAL: Duration = Duration::from_millis(100);
@@ -50,7 +49,7 @@ use setup::Step;
 mod game_icon;
 mod library;
 use ::library::config::{self, Choice, Field, field_for_error};
-use ::library::game_list;
+use ::library::{game_list, meter};
 use library::{GameRow, Library};
 
 /// Lets a dropdown list the shared choices.

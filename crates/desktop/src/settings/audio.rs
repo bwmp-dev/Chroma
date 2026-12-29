@@ -1,6 +1,8 @@
 use super::*;
+#[cfg(windows)]
+use ::library::audio_test;
 use gpui_component::slider::Slider;
-use protocol::{AudioLevel, AudioState};
+use protocol::AudioLevel;
 
 #[cfg(windows)]
 pub(super) enum AudioTest {
@@ -45,14 +47,10 @@ impl SettingsPanel {
             }
         });
         let meter = meter.filter(|_| !pending);
-        let text = match meter.map(|m| m.state) {
-            _ if pending => "Apply to monitor",
-            Some(AudioState::Unavailable) => "Unavailable",
-            Some(AudioState::Waiting) => "Waiting for app",
-            _ if volume == 0. => "Muted",
-            Some(AudioState::Silent) => "No signal",
-            Some(AudioState::Active) => "Recording",
-            None => "Recorder idle",
+        let text = if pending {
+            "Apply to monitor"
+        } else {
+            config::level_text(meter, volume == 0.)
         };
         v_flex()
             .w(px(280.))
@@ -103,18 +101,7 @@ impl SettingsPanel {
         );
         if enabled {
             if cfg!(windows) {
-                let hint = match self.audio_target {
-                    AudioTarget::Desktop => "Records everything on the default output.",
-                    AudioTarget::Game => {
-                        "Follows the captured window. Silent during monitor capture."
-                    }
-                    AudioTarget::Include(_) => {
-                        "Only this app and its child processes are recorded."
-                    }
-                    AudioTarget::Exclude(_) => {
-                        "Excludes one process tree. Waits for a single matching app to be running."
-                    }
-                };
+                let hint = config::audio_source_hint(&self.audio_target);
                 let picker =
                     h_flex()
                         .gap_1()
@@ -134,11 +121,7 @@ impl SettingsPanel {
                         .into_any_element(),
                 );
             }
-            let label = match self.audio_target {
-                AudioTarget::Game => "Game volume",
-                AudioTarget::Include(_) => "App volume",
-                _ => "System volume",
-            };
+            let label = config::audio_volume_label(&self.audio_target);
             rows.push(
                 self.row(
                     label,
@@ -272,7 +255,7 @@ impl SettingsPanel {
                     "Start the recorder with an audio source enabled.".into()
                 }
                 _ if dirty => "Apply changes to test the new mix.".into(),
-                AudioTest::Ready(samples) if samples.iter().all(|s| s.unsigned_abs() <= 8) => {
+                AudioTest::Ready(samples) if audio_test::is_silent(samples) => {
                     "No signal detected. Check your input and levels.".into()
                 }
                 _ => "Five seconds of audio only. Nothing is saved to disk.".into(),
@@ -307,21 +290,14 @@ impl SettingsPanel {
         self.audio_test = AudioTest::Recording;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let response = cx
-                .background_spawn(async { protocol::send(&Request::TestAudio) })
-                .await;
+            let response = cx.background_spawn(async { audio_test::record() }).await;
             let _ = this.update(cx, |s, cx| {
                 if !matches!(s.audio_test, AudioTest::Recording) {
                     return;
                 }
                 s.audio_test = match response {
-                    Ok(Response::AudioSample(samples))
-                        if samples.len() == protocol::AUDIO_TEST_SAMPLES =>
-                    {
-                        AudioTest::Ready(samples)
-                    }
-                    Ok(Response::Error(e)) => AudioTest::Failed(e.into()),
-                    _ => AudioTest::Failed("Start or update the recorder to test audio.".into()),
+                    Ok(samples) => AudioTest::Ready(samples),
+                    Err(e) => AudioTest::Failed(e.into()),
                 };
                 cx.notify();
             });
@@ -339,7 +315,7 @@ impl SettingsPanel {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    if play(&samples) {
+                    if audio_test::play(&samples) {
                         AudioTest::Ready(samples)
                     } else {
                         AudioTest::Failed("Couldn't play the sample.".into())
@@ -354,41 +330,5 @@ impl SettingsPanel {
             });
         })
         .detach();
-    }
-}
-
-#[cfg(windows)]
-fn play(samples: &[i16]) -> bool {
-    use windows::{
-        Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_NODEFAULT, SND_SYNC},
-        core::PCWSTR,
-    };
-    let size = samples.len() as u32 * 2;
-    let rate = protocol::AUDIO_TEST_RATE as u32;
-    // SND_MEMORY needs an aligned RIFF buffer that lives until synchronous playback returns.
-    let mut wav = Vec::with_capacity(samples.len() + 22);
-    for word in [
-        u32::from_le_bytes(*b"RIFF"),
-        36 + size,
-        u32::from_le_bytes(*b"WAVE"),
-        u32::from_le_bytes(*b"fmt "),
-        16,
-        0x00010001, // PCM, one channel
-        rate,
-        rate * 2,
-        0x00100002, // Two-byte frames, 16 bits per sample
-        u32::from_le_bytes(*b"data"),
-        size,
-    ] {
-        wav.extend([word as u16, (word >> 16) as u16]);
-    }
-    wav.extend(samples.iter().map(|s| *s as u16));
-    unsafe {
-        PlaySoundW(
-            PCWSTR(wav.as_ptr()),
-            None,
-            SND_MEMORY | SND_NODEFAULT | SND_SYNC,
-        )
-        .as_bool()
     }
 }

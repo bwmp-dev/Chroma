@@ -2,36 +2,53 @@ use std::collections::BTreeMap;
 use std::io;
 use std::mem::discriminant;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use library::config::{self, Field, field_for_error};
-use library::{clips, platform, recorder};
-use protocol::{Check, Config, Request, Response, VideoCodec};
+use library::recorder::{self, RecorderState};
+use library::{audio_test, clips, platform};
+use protocol::{
+    AudioDevice, AudioTarget, Check, Config, OpenWindow, Request, Response, VideoCodec,
+};
 use windows_reactor::*;
 
 use super::annotate::Owner;
 use super::shell::{CAPTION_SIZE, Message, SECONDARY_OPACITY, Shell, title};
 
+mod audio;
 mod capture;
 mod rows;
 mod saving;
 mod system;
+mod voice;
+
+use audio::{Levels, Probe, Test, drop_double_discord};
+use voice::{PhraseEdit, PhraseText};
 
 const CHEVRON_GLYPH: &str = "\u{E76C}";
+/// How long `Work::WaitForLevels` lasts.
+pub const LEVELS_INTERVAL: Duration = Duration::from_millis(100);
+
 const WARNING_GLYPH: &str = "\u{E7BA}";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Section {
     #[default]
     Capture,
+    Audio,
     Saving,
+    Voice,
     Startup,
     SystemCheck,
 }
 
 impl Section {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 6] = [
         Self::Capture,
+        Self::Audio,
         Self::Saving,
+        Self::Voice,
         Self::Startup,
         Self::SystemCheck,
     ];
@@ -39,7 +56,9 @@ impl Section {
     pub fn title(self) -> &'static str {
         match self {
             Self::Capture => "Capture",
+            Self::Audio => "Audio",
             Self::Saving => "Saving",
+            Self::Voice => "Voice",
             Self::Startup => "Startup",
             Self::SystemCheck => "System check",
         }
@@ -48,6 +67,8 @@ impl Section {
     fn description(self) -> &'static str {
         match self {
             Self::Capture => "What gets recorded, and at what quality.",
+            Self::Audio => "Which sounds end up in your clips.",
+            Self::Voice => "Save clips hands-free by saying a phrase.",
             Self::Saving => "How much is kept, and how you save it.",
             Self::Startup => platform::STARTUP_DESCRIPTION,
             Self::SystemCheck => "Make sure recording works on this PC.",
@@ -57,14 +78,16 @@ impl Section {
     fn icon(self) -> &'static str {
         match self {
             Self::Capture => "\u{E7F4}",
+            Self::Audio => "\u{E767}",
             Self::Saving => "\u{EDA2}",
+            Self::Voice => "\u{E720}",
             Self::Startup => "\u{E7E8}",
             Self::SystemCheck => "\u{E9D9}",
         }
     }
 }
 
-/// A changed setting. Numbers are kept as typed.
+/// A changed setting. Numbers are kept as typed, and volumes are in percent.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Edit {
     Monitor(u32),
@@ -79,6 +102,26 @@ pub enum Edit {
     SizeLimit(Option<String>),
     AgeLimit(Option<String>),
     ScreenshotsOnly(bool),
+    SystemAudio(bool),
+    AudioSource(AudioTarget),
+    SystemVolume(u32),
+    Discord(bool),
+    DiscordVolume(u32),
+    Mic(bool),
+    MicDevice(Option<String>),
+    MicVolume(u32),
+    SeparateTracks(bool),
+    Voice(bool),
+    VoiceDevice(Option<String>),
+    Phrases(Vec<PhraseText>),
+}
+
+fn percent(volume: f32) -> u32 {
+    (volume * 100.0).round() as u32
+}
+
+fn volume(percent: u32) -> f32 {
+    percent as f32 / 100.0
 }
 
 fn number(text: &str, name: &str) -> Result<u32, String> {
@@ -106,6 +149,25 @@ impl Edit {
             Self::SizeLimit(text) => config.cleanup_max_gb = limit(text, "Folder size limit")?,
             Self::AgeLimit(text) => config.cleanup_max_days = limit(text, "Age limit")?,
             Self::ScreenshotsOnly(on) => config.screenshots_only = *on,
+            Self::SystemAudio(on) => {
+                config.capture_system_audio = *on;
+                drop_double_discord(*on, &config.audio_target, &mut config.capture_discord);
+            }
+            Self::AudioSource(source) => {
+                config.audio_target = source.clone();
+                let system_audio = config.capture_system_audio;
+                drop_double_discord(system_audio, source, &mut config.capture_discord);
+            }
+            Self::SystemVolume(percent) => config.system_volume = volume(*percent),
+            Self::Discord(on) => config.capture_discord = *on,
+            Self::DiscordVolume(percent) => config.discord_volume = volume(*percent),
+            Self::Mic(on) => config.capture_mic = *on,
+            Self::MicDevice(device) => config.mic_device.clone_from(device),
+            Self::MicVolume(percent) => config.mic_volume = volume(*percent),
+            Self::SeparateTracks(on) => config.separate_audio_tracks = *on,
+            Self::Voice(on) => config.voice_clip = *on,
+            Self::VoiceDevice(device) => config.voice_device.clone_from(device),
+            Self::Phrases(texts) => config.voice_phrases = voice::parse(texts)?,
         }
         Ok(())
     }
@@ -124,6 +186,24 @@ impl Edit {
             Self::SizeLimit(text) => form.size_limit = text,
             Self::AgeLimit(text) => form.age_limit = text,
             Self::ScreenshotsOnly(on) => form.screenshots_only = on,
+            Self::SystemAudio(on) => {
+                form.system_audio = on;
+                drop_double_discord(on, &form.audio_source, &mut form.discord);
+            }
+            Self::AudioSource(source) => {
+                drop_double_discord(form.system_audio, &source, &mut form.discord);
+                form.audio_source = source;
+            }
+            Self::SystemVolume(percent) => form.system_volume = percent,
+            Self::Discord(on) => form.discord = on,
+            Self::DiscordVolume(percent) => form.discord_volume = percent,
+            Self::Mic(on) => form.mic = on,
+            Self::MicDevice(device) => form.mic_device = device,
+            Self::MicVolume(percent) => form.mic_volume = percent,
+            Self::SeparateTracks(on) => form.separate_tracks = on,
+            Self::Voice(on) => form.voice = on,
+            Self::VoiceDevice(device) => form.voice_device = device,
+            Self::Phrases(phrases) => form.phrases = phrases,
         }
     }
 
@@ -148,6 +228,16 @@ impl Edit {
             | Self::SizeLimit(_)
             | Self::AgeLimit(_) => Section::Saving,
             Self::ScreenshotsOnly(_) => Section::Startup,
+            Self::SystemAudio(_)
+            | Self::AudioSource(_)
+            | Self::SystemVolume(_)
+            | Self::Discord(_)
+            | Self::DiscordVolume(_)
+            | Self::Mic(_)
+            | Self::MicDevice(_)
+            | Self::MicVolume(_)
+            | Self::SeparateTracks(_) => Section::Audio,
+            Self::Voice(_) | Self::VoiceDevice(_) | Self::Phrases(_) => Section::Voice,
         }
     }
 
@@ -161,9 +251,9 @@ impl Edit {
             Self::ClipsFolder(_) => Field::ClipsFolder,
             Self::SizeLimit(_) => Field::FolderSizeLimit,
             Self::AgeLimit(_) => Field::AgeLimit,
-            Self::Monitor(_) | Self::Codec(_) | Self::Notify(_) | Self::ScreenshotsOnly(_) => {
-                return None;
-            }
+            Self::MicVolume(_) => Field::MicVolume,
+            Self::Voice(_) | Self::Phrases(_) => Field::Phrases,
+            _ => return None,
         })
     }
 }
@@ -183,6 +273,18 @@ pub struct Form {
     size_limit: Option<String>,
     age_limit: Option<String>,
     screenshots_only: bool,
+    system_audio: bool,
+    audio_source: AudioTarget,
+    system_volume: u32,
+    discord: bool,
+    discord_volume: u32,
+    mic: bool,
+    mic_device: Option<String>,
+    mic_volume: u32,
+    separate_tracks: bool,
+    voice: bool,
+    voice_device: Option<String>,
+    phrases: Vec<PhraseText>,
 }
 
 impl From<&Config> for Form {
@@ -201,6 +303,18 @@ impl From<&Config> for Form {
             size_limit: config.cleanup_max_gb.map(|gb| gb.to_string()),
             age_limit: config.cleanup_max_days.map(|days| days.to_string()),
             screenshots_only: config.screenshots_only,
+            system_audio: config.capture_system_audio,
+            audio_source: config.audio_target.clone(),
+            system_volume: percent(config.system_volume),
+            discord: config.capture_discord,
+            discord_volume: percent(config.discord_volume),
+            mic: config.capture_mic,
+            mic_device: config.mic_device.clone(),
+            mic_volume: percent(config.mic_volume),
+            separate_tracks: config.separate_audio_tracks,
+            voice: config.voice_clip,
+            voice_device: config.voice_device.clone(),
+            phrases: config.voice_phrases.iter().map(Into::into).collect(),
         }
     }
 }
@@ -257,6 +371,15 @@ pub struct Settings {
     /// Whether the dialog to choose the clips folder is open.
     browsing: bool,
     monitors: Vec<String>,
+    microphones: Vec<AudioDevice>,
+    windows: Vec<OpenWindow>,
+    /// The latest levels, or `None` while there are none to show.
+    levels: Option<Levels>,
+    /// Whether the levels are being read or soon will be.
+    measuring: bool,
+    test: Test,
+    /// Raised by each test and when its result is no longer wanted, so older replies are ignored.
+    tests: u32,
     checks: Option<Result<Vec<Check>, String>>,
     checking: bool,
     /// `None` until read.
@@ -285,7 +408,18 @@ pub enum Event {
     ConfigLoaded(u32, Result<Box<Config>, String>),
     Reload,
     MonitorsLoaded(Vec<String>),
+    MicrophonesLoaded(Vec<AudioDevice>),
+    WindowsLoaded(Vec<OpenWindow>),
+    RefreshAudio,
+    Levels(Probe, Option<Levels>),
+    LevelsDue,
+    TestAudio,
+    /// `tests` when it was started, and the samples.
+    Tested(u32, Result<Vec<i16>, String>),
+    PlayTest,
+    Played(u32, bool),
     Edit(Edit),
+    Phrase(PhraseEdit),
     Apply,
     Discard,
     /// The settings in effect after a save.
@@ -311,6 +445,13 @@ pub enum Work {
     SaveAutostart(bool),
     ReadConfig(u32),
     ListMonitors,
+    ListMicrophones,
+    ListWindows,
+    ReadLevels(Probe),
+    /// Send `Event::LevelsDue` after `LEVELS_INTERVAL`. `Shell` does this itself.
+    WaitForLevels,
+    TestAudio(u32),
+    PlayTest(u32, Arc<[i16]>),
     Save(Vec<Edit>),
     Browse(PathBuf),
     OpenFolder(PathBuf),
@@ -319,6 +460,12 @@ pub enum Work {
 
 impl Settings {
     pub fn handle(&mut self, event: Event) -> Vec<Work> {
+        let mut work = self.update(event);
+        work.extend(self.measure());
+        work
+    }
+
+    fn update(&mut self, event: Event) -> Vec<Work> {
         match event {
             Event::Open => {
                 self.autostart_changed = false;
@@ -333,8 +480,11 @@ impl Settings {
                 self.section = Some(section);
                 self.last = section;
                 let mut work = self.read_config();
-                if section == Section::Capture {
-                    work.push(Work::ListMonitors);
+                match section {
+                    Section::Capture => work.push(Work::ListMonitors),
+                    Section::Audio => work.extend([Work::ListMicrophones, Work::ListWindows]),
+                    Section::Voice => work.push(Work::ListMicrophones),
+                    Section::Saving | Section::Startup | Section::SystemCheck => {}
                 }
                 return work;
             }
@@ -374,9 +524,53 @@ impl Settings {
             }
             Event::Reload => return self.read_config(),
             Event::MonitorsLoaded(monitors) => self.monitors = monitors,
+            Event::MicrophonesLoaded(microphones) => self.microphones = microphones,
+            Event::WindowsLoaded(windows) => self.windows = windows,
+            Event::RefreshAudio => return vec![Work::ListMicrophones, Work::ListWindows],
+            Event::Levels(probe, levels) => {
+                self.levels = levels.filter(|_| self.probe() == Some(probe));
+                return vec![Work::WaitForLevels];
+            }
+            Event::LevelsDue => self.measuring = false,
+            Event::TestAudio if self.can_test() => {
+                self.tests += 1;
+                self.test = Test::Recording;
+                return vec![Work::TestAudio(self.tests)];
+            }
+            Event::TestAudio => {}
+            Event::Tested(test, result) if test == self.tests => {
+                self.test = match result {
+                    Ok(samples) => Test::Ready(samples.into()),
+                    Err(e) => Test::Failed(e),
+                };
+            }
+            Event::PlayTest => {
+                if let Test::Ready(samples) = &self.test {
+                    let samples = Arc::clone(samples);
+                    self.test = Test::Playing(Arc::clone(&samples));
+                    return vec![Work::PlayTest(self.tests, samples)];
+                }
+            }
+            Event::Played(test, played) if test == self.tests => {
+                self.test = match std::mem::take(&mut self.test) {
+                    Test::Playing(samples) if played => Test::Ready(samples),
+                    _ => Test::Failed("Couldn't play the sample.".into()),
+                };
+            }
+            Event::Tested(..) | Event::Played(..) => {}
             Event::Edit(edit) => {
-                let send = matches!(edit, Edit::Notify(_));
+                let send = matches!(
+                    edit,
+                    Edit::Notify(_) | Edit::Voice(_) | Edit::VoiceDevice(_)
+                );
                 return self.change(edit, send);
+            }
+            Event::Phrase(edit) => {
+                if let Some(form) = self.form() {
+                    let mut phrases = form.phrases;
+                    edit.apply(&mut phrases);
+                    return self.change(Edit::Phrases(phrases), false);
+                }
             }
             Event::Apply => {
                 self.problem = None;
@@ -437,6 +631,53 @@ impl Settings {
         self.drafts.retain(|draft| draft.send);
         self.problem = None;
         self.recording = None;
+        self.levels = None;
+        self.forget_test();
+    }
+
+    fn forget_test(&mut self) {
+        self.tests += 1;
+        self.test = Test::Idle;
+    }
+
+    fn probe(&self) -> Option<Probe> {
+        let form = self.form()?;
+        // Nothing is listened to then.
+        if self.saved.as_ref()?.screenshots_only {
+            return None;
+        }
+        match self.section? {
+            Section::Audio => Some(Probe {
+                input: form.mic.then_some(form.mic_device),
+                recorder: true,
+            }),
+            Section::Voice if form.voice => Some(Probe {
+                input: Some(form.voice_device.or(form.mic_device)),
+                recorder: false,
+            }),
+            _ => None,
+        }
+    }
+
+    fn measure(&mut self) -> Option<Work> {
+        if self.measuring {
+            return None;
+        }
+        let probe = self.probe()?;
+        self.measuring = true;
+        Some(Work::ReadLevels(probe))
+    }
+
+    fn records_audio(&self) -> bool {
+        self.levels.as_ref().is_some_and(|levels| {
+            let sources = &levels.recorder;
+            sources.system.is_some() || sources.discord.is_some() || sources.mic.is_some()
+        })
+    }
+
+    fn can_test(&self) -> bool {
+        let busy = matches!(self.test, Test::Recording | Test::Playing(_));
+        !busy && !self.has_pending() && self.saving.is_empty() && self.records_audio()
     }
 
     fn read_config(&mut self) -> Vec<Work> {
@@ -496,6 +737,7 @@ impl Settings {
                 self.drafts.retain(|draft| !saving.contains(&draft.edit));
                 self.saved = Some(*config);
                 self.errors.remove(&Action::Save);
+                self.forget_test();
                 work.extend(self.check());
             }
             Err(text) => {
@@ -627,6 +869,24 @@ pub fn run(work: Work, app: &str, owner: Option<Owner>) -> Event {
             // The saved monitor is still listed.
             _ => Vec::new(),
         }),
+        Work::ListMicrophones => {
+            Event::MicrophonesLoaded(match protocol::send(&Request::ListMicrophones) {
+                Ok(Response::Microphones(microphones)) => microphones,
+                // The saved one is still listed.
+                _ => Vec::new(),
+            })
+        }
+        Work::ListWindows => Event::WindowsLoaded(match protocol::send(&Request::ListWindows) {
+            Ok(Response::Windows(windows)) => windows,
+            _ => Vec::new(),
+        }),
+        Work::ReadLevels(probe) => {
+            let levels = audio::read_levels(&probe, owner);
+            Event::Levels(probe, levels)
+        }
+        Work::WaitForLevels => Event::LevelsDue,
+        Work::TestAudio(test) => Event::Tested(test, audio_test::record()),
+        Work::PlayTest(test, samples) => Event::Played(test, audio_test::play(&samples)),
         Work::Save(edits) => {
             let result = config::edit(|config| edits.iter().try_for_each(|e| e.apply(config)));
             Event::Saved(result.map(|(config, _)| Box::new(config)))
@@ -689,7 +949,7 @@ pub fn heading(settings: &Settings, context: &ViewContext<Shell>) -> View {
         .into()
 }
 
-pub fn page(settings: &Settings, running: bool, context: &ViewContext<Shell>) -> View {
+pub fn page(settings: &Settings, recorder: &RecorderState, context: &ViewContext<Shell>) -> View {
     let Some(section) = settings.section else {
         return section_list(settings, context);
     };
@@ -702,11 +962,25 @@ pub fn page(settings: &Settings, running: bool, context: &ViewContext<Shell>) ->
     } else if let Some(form) = settings.form() {
         match section {
             Section::Capture => rows.extend(capture::rows(settings, &form, context)),
+            Section::Audio => {
+                let saved = settings
+                    .saved
+                    .as_ref()
+                    .map_or_else(|| form.clone(), Form::from);
+                rows.extend(audio::rows(settings, &form, &saved, context));
+            }
             Section::Saving => rows.extend(saving::rows(settings, &form, context)),
+            Section::Voice => {
+                let heard = match recorder {
+                    RecorderState::Running(status) => status.last_heard.as_ref(),
+                    _ => None,
+                };
+                rows.extend(voice::rows(settings, &form, heard, context));
+            }
             Section::Startup => rows.push(system::screenshots_only_row(&form, context)),
             Section::SystemCheck => {}
         }
-        if !running {
+        if matches!(recorder, RecorderState::NotRunning) {
             rows.push(
                 rows::caption(
                     "The recorder isn't running. Changes to it take effect when it starts.",
@@ -1004,6 +1278,150 @@ mod tests {
         assert!(settings.drafts.is_empty());
     }
 
+    /// Sends the replies to a level reading until nothing more is read, or a few times.
+    fn readings(settings: &mut Settings, mut work: Vec<Work>) -> Vec<Probe> {
+        let mut probes = Vec::new();
+        for _ in 0..3 {
+            let Some(probe) = work.into_iter().find_map(|work| match work {
+                Work::ReadLevels(probe) => Some(probe),
+                _ => None,
+            }) else {
+                break;
+            };
+            probes.push(probe.clone());
+            let wait = settings.handle(Event::Levels(probe, Some(Levels::default())));
+            assert_eq!(wait, [Work::WaitForLevels]);
+            work = settings.handle(Event::LevelsDue);
+        }
+        probes
+    }
+
+    fn recording_audio() -> Settings {
+        let mut settings = showing(Section::Audio);
+        let mut levels = Levels::default();
+        levels.recorder.system = Some(protocol::AudioLevel::default());
+        let probe = settings.probe().unwrap();
+        settings.handle(Event::Levels(probe, Some(levels)));
+        settings
+    }
+
+    #[test]
+    fn levels_are_read_only_while_the_page_is_shown() {
+        let mut settings = showing(Section::Audio);
+        assert!(settings.measuring);
+        let work = settings.handle(Event::LevelsDue);
+        assert_eq!(readings(&mut settings, work).len(), 3);
+
+        settings.handle(Event::Close);
+        assert!(settings.levels.is_none());
+        assert!(settings.handle(Event::LevelsDue).is_empty());
+        assert!(!settings.measuring);
+
+        let mut settings = showing(Section::Voice);
+        assert!(!settings.measuring);
+        let work = settings.handle(Event::Edit(Edit::Voice(true)));
+        let probes = readings(&mut settings, work);
+        assert!(probes.iter().all(|probe| !probe.recorder) && probes.len() == 3);
+        settings.handle(Event::Edit(Edit::Voice(false)));
+        settings.handle(Event::LevelsDue);
+        assert!(!settings.measuring);
+    }
+
+    #[test]
+    fn a_level_of_another_device_is_not_shown() {
+        let mut settings = showing(Section::Audio);
+        settings.handle(Event::Edit(Edit::Mic(true)));
+        let probe = settings.probe().unwrap();
+        settings.handle(Event::Edit(Edit::MicDevice(Some("other".into()))));
+        settings.handle(Event::Levels(probe, Some(Levels::default())));
+        assert!(settings.levels.is_none());
+        settings.handle(Event::LevelsDue);
+        let probe = settings.probe().unwrap();
+        assert_eq!(probe.input, Some(Some("other".into())));
+        settings.handle(Event::Levels(probe, Some(Levels::default())));
+        assert!(settings.levels.is_some());
+    }
+
+    #[test]
+    fn an_unplugged_device_stays_selected() {
+        let mut settings = showing(Section::Audio);
+        let gone = Edit::MicDevice(Some("gone".into()));
+        settings.handle(Event::Edit(gone));
+        settings.handle(Event::MicrophonesLoaded(vec![AudioDevice {
+            id: "present".into(),
+            name: "Present".into(),
+        }]));
+        let device = settings.form().unwrap().mic_device;
+        assert_eq!(device.as_deref(), Some("gone"));
+        let choices = audio::microphone_choices("Default", &settings, device.as_deref());
+        assert_eq!(choices.last().unwrap().value, device);
+    }
+
+    #[test]
+    fn discord_needs_a_separate_source() {
+        let mut settings = showing(Section::Audio);
+        settings.handle(Event::Edit(Edit::SystemAudio(true)));
+        settings.handle(Event::Edit(Edit::AudioSource(AudioTarget::Game)));
+        settings.handle(Event::Edit(Edit::Discord(true)));
+        assert!(settings.form().unwrap().discord);
+        settings.handle(Event::Edit(Edit::AudioSource(AudioTarget::Desktop)));
+        let form = settings.form().unwrap();
+        assert!(!form.discord && !audio::can_split_discord(&form));
+        settings.handle(Event::Apply);
+        settings.handle(saved(&settings));
+        let config = settings.saved.as_ref().unwrap();
+        assert!(!config.capture_discord);
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn the_audio_test_waits_for_applied_changes() {
+        let mut settings = recording_audio();
+        settings.handle(Event::Edit(Edit::SystemVolume(50)));
+        assert!(settings.handle(Event::TestAudio).is_empty());
+        settings.handle(Event::Discard);
+        let work = settings.handle(Event::TestAudio);
+        let test = settings.tests;
+        assert_eq!(work, [Work::TestAudio(test)]);
+        assert!(settings.handle(Event::TestAudio).is_empty());
+
+        settings.handle(Event::Tested(test, Ok(vec![500; 4])));
+        assert_eq!(settings.handle(Event::PlayTest).len(), 1);
+        settings.handle(Event::Played(test, true));
+        assert!(matches!(settings.test, Test::Ready(_)));
+
+        settings.handle(Event::Edit(Edit::SystemVolume(50)));
+        settings.handle(Event::Apply);
+        settings.handle(saved(&settings));
+        assert!(matches!(settings.test, Test::Idle));
+        settings.handle(Event::Tested(test, Ok(Vec::new())));
+        assert!(matches!(settings.test, Test::Idle));
+    }
+
+    #[test]
+    fn typed_phrases_wait_but_voice_options_apply_at_once() {
+        let mut settings = showing(Section::Voice);
+        settings.handle(Event::Phrase(PhraseEdit::Add));
+        assert!(!settings.has_pending());
+        let last = settings.form().unwrap().phrases.len() - 1;
+        let typed = PhraseEdit::Phrase(last, "save it".into());
+        assert!(settings.handle(Event::Phrase(typed)).is_empty());
+        assert!(settings.has_pending());
+        assert_eq!(settings.consequence(true), "");
+
+        let work = settings.handle(Event::Edit(Edit::Voice(true)));
+        assert_eq!(saves(work), [[Edit::Voice(true)]]);
+        settings.handle(saved(&settings));
+        let config = settings.saved.clone().unwrap();
+        assert!(config.voice_clip);
+        assert_eq!(config.voice_phrases, Config::default().voice_phrases);
+
+        settings.handle(Event::Apply);
+        settings.handle(saved(&settings));
+        let phrases = &settings.saved.as_ref().unwrap().voice_phrases;
+        assert_eq!(phrases.last().unwrap().phrase, "save it");
+    }
+
     #[test]
     fn unreadable_settings_offer_nothing_to_change() {
         let mut settings = showing(Section::Capture);
@@ -1054,6 +1472,21 @@ mod tests {
             Edit::SizeLimit(texts("5")),
             Edit::AgeLimit(texts("6")),
             Edit::ScreenshotsOnly(true),
+            Edit::SystemAudio(!Config::default().capture_system_audio),
+            Edit::AudioSource(AudioTarget::Game),
+            Edit::SystemVolume(33),
+            Edit::Discord(true),
+            Edit::DiscordVolume(150),
+            Edit::Mic(!Config::default().capture_mic),
+            Edit::MicDevice(texts("mic")),
+            Edit::MicVolume(7),
+            Edit::SeparateTracks(!Config::default().separate_audio_tracks),
+            Edit::Voice(true),
+            Edit::VoiceDevice(texts("mic")),
+            Edit::Phrases(vec![PhraseText {
+                phrase: "big clip".into(),
+                seconds: "20".into(),
+            }]),
         ] {
             let mut config = Config::default();
             let mut form = Form::from(&config);
