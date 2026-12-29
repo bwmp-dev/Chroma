@@ -1,5 +1,5 @@
 $ErrorActionPreference = 'Stop'
-. "$PSScriptRoot\..\crates\desktop\src\signing.ps1"
+. "$PSScriptRoot\..\crates\library\src\signing.ps1"
 
 function New-TestSigner([string]$Thumbprint, [string[]]$Usages) {
     $oids = [Security.Cryptography.OidCollection]::new()

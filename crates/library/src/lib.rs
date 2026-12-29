@@ -15,3 +15,5 @@ pub mod preview;
 pub mod recorder;
 pub mod session;
 pub mod thumbnail;
+#[cfg(windows)]
+pub mod update;

@@ -1011,10 +1011,7 @@ dependencies = [
  "gpui-pre-platform",
  "image",
  "rfd",
- "semver",
- "serde_json",
  "tempfile",
- "ureq",
  "windows 0.61.3",
 ]
 
@@ -1041,7 +1038,10 @@ dependencies = [
  "gstreamer",
  "gstreamer-app",
  "image",
+ "semver",
+ "serde_json",
  "tempfile",
+ "ureq",
  "url",
  "windows 0.61.3",
 ]

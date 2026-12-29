@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use library::config::{self, Field, field_for_error};
 use library::recorder::{self, RecorderState};
+use library::update::Release;
 use library::{audio_test, clips, game_list, platform};
 use protocol::{
     AudioDevice, AudioTarget, Check, Config, GameInfo, OpenWindow, Request, Response, VideoCodec,
@@ -25,16 +26,19 @@ mod saving;
 mod setup;
 mod sharing;
 mod system;
+mod update;
 mod voice;
 
 use audio::{Levels, Probe, Test, drop_double_discord};
 use games::{GameAction, GameEdit, GameForm, GameKey, Games, IconSource, QualityText};
 use setup::Setup;
 use sharing::{Request as SharingRequest, Sharing};
+use update::Updates;
 use voice::{PhraseEdit, PhraseText};
 
 pub use setup::{Step, is_first_run};
 pub use sharing::{Removal, SharingEvent};
+pub use update::{CHECK_INTERVAL, UpdateEvent};
 
 const CHEVRON_GLYPH: &str = "\u{E76C}";
 /// How long `Work::WaitForLevels` lasts.
@@ -75,7 +79,7 @@ impl Section {
             Self::Saving => "Saving",
             Self::Voice => "Voice",
             Self::Sharing => "Sharing",
-            Self::Startup => "Startup",
+            Self::Startup => "Startup & updates",
             Self::SystemCheck => "System check",
         }
     }
@@ -423,6 +427,7 @@ pub struct Settings {
     tests: u32,
     checks: Option<Result<Vec<Check>, String>>,
     checking: bool,
+    updates: Updates,
     /// `None` until read.
     autostart: Option<bool>,
     /// The position being saved, shown until the result is known.
@@ -486,6 +491,7 @@ pub enum Event {
     Sharing(SharingEvent),
     Check,
     Checked(Result<Vec<Check>, String>),
+    Update(UpdateEvent),
     DismissError(Action),
 }
 
@@ -516,6 +522,13 @@ pub enum Work {
     /// `Shell` does this itself.
     ShowLibrary,
     Check,
+    CheckForUpdate,
+    /// Send `UpdateEvent::Check` after `CHECK_INTERVAL`. `Shell` does this itself.
+    WaitToCheckForUpdate,
+    PrepareUpdate(Release),
+    /// Call `Settings::install_update`. `Shell` does this itself.
+    InstallUpdate,
+    OpenRelease(String),
 }
 
 impl Settings {
@@ -716,6 +729,7 @@ impl Settings {
                 self.checking = false;
                 self.checks = Some(checks);
             }
+            Event::Update(event) => return self.updates.handle(event).into_iter().collect(),
             Event::DismissError(action) => _ = self.errors.remove(&action),
         }
         Vec::new()
@@ -1132,7 +1146,13 @@ pub fn run(work: Work, app: &str, owner: Option<Owner>) -> Event {
         Work::OpenFolder(folder) => Event::FolderOpened(open_folder(&folder)),
         Work::Sharing(request) => Event::Sharing(SharingEvent::Done(sharing::run(request, owner))),
         Work::CopyLink(id, link) => Event::Sharing(sharing::copy_link(id, &link)),
-        Work::AskToRemove(_) | Work::ShowLibrary => unreachable!("`Shell` does this itself"),
+        Work::AskToRemove(_)
+        | Work::ShowLibrary
+        | Work::WaitToCheckForUpdate
+        | Work::InstallUpdate => unreachable!("`Shell` does this itself"),
+        Work::CheckForUpdate => update::check(),
+        Work::PrepareUpdate(release) => update::prepare(release),
+        Work::OpenRelease(page) => update::open_release(&page),
         Work::Check => Event::Checked(match protocol::send(&Request::Diagnostics) {
             Ok(Response::Diagnostics(checks)) => Ok(checks),
             Ok(Response::Error(e)) => Err(e),
@@ -1197,6 +1217,7 @@ pub fn page(settings: &Settings, recorder: &RecorderState, context: &ViewContext
     };
     let mut rows = Vec::new();
     if section == Section::Startup {
+        rows.push(update::update_row(settings, context));
         rows.push(system::startup_row(settings, context));
     }
     if section == Section::SystemCheck {
@@ -1264,7 +1285,11 @@ fn section_list(settings: &Settings, context: &ViewContext<Shell>) -> View {
         let description = match failed {
             1 if section == Section::SystemCheck => "1 problem found.".into(),
             2.. if section == Section::SystemCheck => format!("{failed} problems found."),
-            _ => section.description().to_string(),
+            _ => {
+                let update = settings.updates.note();
+                let update = update.filter(|_| section == Section::Startup);
+                update.unwrap_or_else(|| section.description().into())
+            }
         };
         let chevron = FontIcon::new().glyph(CHEVRON_GLYPH).font_size(CAPTION_SIZE);
         let content =

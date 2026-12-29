@@ -12,23 +12,64 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const REPOSITORY: &str = "bwmp-dev/Chroma";
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const UPDATE_SCRIPT: &str = concat!(
     include_str!("signing.ps1"),
     "\n",
+    include_str!("update-rules.ps1"),
+    "\n",
     include_str!("update.ps1")
 );
 
-#[derive(Clone, Debug)]
+/// An app that updates itself.
+#[derive(Debug)]
+pub struct Product {
+    pub name: &'static str,
+    /// Its folder in the user's programs.
+    folder: &'static str,
+    registry_key: &'static str,
+    upgrade_code: &'static str,
+    package_prefix: &'static str,
+    tag_prefix: &'static str,
+    /// Where GitHub lists its releases.
+    releases: &'static str,
+    pub current: &'static str,
+}
+
+pub const CHROMA: Product = Product {
+    name: "Chroma",
+    folder: "Chroma",
+    registry_key: r"HKCU:\Software\Chroma\Installer",
+    upgrade_code: "{EF7EB04C-8291-4B81-8D85-0FA5FD583563}",
+    package_prefix: "Chroma",
+    tag_prefix: "v",
+    releases: "releases/latest",
+    current: env!("CARGO_PKG_VERSION"),
+};
+
+/// Its releases are never marked latest, because Chroma would offer them.
+pub const fn chroma_native(current: &'static str) -> Product {
+    Product {
+        name: "Chroma Native",
+        folder: "Chroma Native",
+        registry_key: r"HKCU:\Software\Chroma Native\Installer",
+        upgrade_code: "{3550B9B2-74D2-44FC-A89D-BBB01F176D91}",
+        package_prefix: "Chroma-Native",
+        tag_prefix: "native-v",
+        releases: "releases?per_page=100",
+        current,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Release {
     pub version: Version,
     pub page: String,
     package: Option<Package>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Package {
     url: String,
     size: u64,
@@ -41,24 +82,57 @@ impl Release {
     }
 }
 
-type Result<T> = std::result::Result<T, &'static str>;
+type Result<T> = std::result::Result<T, String>;
 
-fn parse_release(data: &[u8], current: &str) -> Result<Option<Release>> {
-    const INVALID: &str = "GitHub returned incomplete release information.";
+const INVALID: &str = "GitHub returned incomplete release information.";
+
+/// The newest release in GitHub's reply, which is a list or the latest release.
+fn parse_releases(data: &[u8], product: &Product) -> Result<Option<Release>> {
     let json: Value = serde_json::from_slice(data).map_err(|_| INVALID)?;
+    let Value::Array(releases) = json else {
+        return parse_release(&json, product);
+    };
+    let mut newest: Option<Release> = None;
+    let mut unreadable = None;
+    for json in &releases {
+        let tag = json["tag_name"].as_str().ok_or(INVALID)?;
+        let other = !tag.starts_with(product.tag_prefix);
+        if other || json["draft"] == true || json["prerelease"] == true {
+            continue;
+        }
+        match parse_release(json, product) {
+            Ok(Some(release)) if newest.as_ref().is_none_or(|n| n.version < release.version) => {
+                newest = Some(release);
+            }
+            Ok(_) => {}
+            Err(e) => unreadable = Some(e),
+        }
+    }
+    match (newest, unreadable) {
+        (None, Some(e)) => Err(e),
+        (newest, _) => Ok(newest),
+    }
+}
+
+fn parse_release(json: &Value, product: &Product) -> Result<Option<Release>> {
     if json["draft"] != false || json["prerelease"] != false {
-        return Err(INVALID);
+        return Err(INVALID.into());
     }
     let tag = json["tag_name"].as_str().ok_or(INVALID)?;
-    let version = Version::parse(tag.strip_prefix('v').unwrap_or(tag)).map_err(|_| INVALID)?;
+    let version = match tag.strip_prefix(product.tag_prefix) {
+        Some(version) => version,
+        None if product.tag_prefix == CHROMA.tag_prefix => tag,
+        None => return Err(INVALID.into()),
+    };
+    let version = Version::parse(version).map_err(|_| INVALID)?;
     if !version.pre.is_empty()
         || !version.build.is_empty()
-        || version <= Version::parse(current).map_err(|_| INVALID)?
+        || version <= Version::parse(product.current).map_err(|_| INVALID)?
     {
         return Ok(None);
     }
 
-    let name = format!("Chroma-{version}-windows-x64.msi");
+    let name = format!("{}-{version}-windows-x64.msi", product.package_prefix);
     let url = format!("https://github.com/{REPOSITORY}/releases/download/{tag}/{name}");
     let package = json["assets"]
         .as_array()
@@ -86,9 +160,9 @@ fn parse_release(data: &[u8], current: &str) -> Result<Option<Release>> {
     }))
 }
 
-fn client(timeout: u64) -> ureq::Agent {
+fn client(product: &Product, timeout: u64) -> ureq::Agent {
     ureq::Agent::config_builder()
-        .user_agent(concat!("Chroma/", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!("{}/{}", product.package_prefix, product.current))
         .tls_config(
             TlsConfig::builder()
                 .provider(TlsProvider::NativeTls)
@@ -104,37 +178,43 @@ fn client(timeout: u64) -> ureq::Agent {
         .new_agent()
 }
 
-pub fn check() -> Result<Option<Release>> {
-    let mut response = client(15)
+pub fn check(product: &Product) -> Result<Option<Release>> {
+    let mut response = client(product, 15)
         .get(format!(
-            "https://api.github.com/repos/{REPOSITORY}/releases/latest"
+            "https://api.github.com/repos/{REPOSITORY}/{}",
+            product.releases
         ))
         .header("Accept", "application/vnd.github+json")
         .call()
         .map_err(|_| "Couldn’t reach GitHub. Check your connection and try again.")?;
     match response.status().as_u16() {
         200 => (),
-        404 => return Err("No public Chroma release is available on GitHub yet."),
-        403 | 429 => return Err("GitHub limited update checks. Try again later."),
-        _ => return Err("GitHub couldn’t provide an update. Try again later."),
+        404 => {
+            return Err(format!(
+                "No public {} release is available on GitHub yet.",
+                product.name
+            ));
+        }
+        403 | 429 => return Err("GitHub limited update checks. Try again later.".into()),
+        _ => return Err("GitHub couldn’t provide an update. Try again later.".into()),
     }
     let data = response
         .body_mut()
         .with_config()
-        .limit(1024 * 1024)
+        .limit(8 * 1024 * 1024)
         .read_to_vec()
         .map_err(|_| "Couldn’t read the GitHub release.")?;
-    let mut release = parse_release(&data, CURRENT)?;
+    let mut release = parse_releases(&data, product)?;
     if let Some(release) = &mut release
         && release.package.is_some()
-        && !signed_installation()
+        && !signed_installation(product)
     {
         release.package = None;
     }
     Ok(release)
 }
 
-fn powershell() -> io::Result<Command> {
+fn powershell(product: &Product) -> io::Result<Command> {
     let root = std::env::var_os("SystemRoot")
         .ok_or_else(|| io::Error::other("Missing Windows directory"))?;
     let mut cmd = Command::new(
@@ -142,12 +222,16 @@ fn powershell() -> io::Result<Command> {
     );
     cmd.creation_flags(0x08000000)
         .env("CHROMA_MANAGER", std::env::current_exe()?)
+        .env("CHROMA_NAME", product.name)
+        .env("CHROMA_FOLDER", product.folder)
+        .env("CHROMA_KEY", product.registry_key)
+        .env("CHROMA_UPGRADE_CODE", product.upgrade_code)
         .args(["-NoProfile", "-NonInteractive", "-Command"]);
     Ok(cmd)
 }
 
-fn signed_installation() -> bool {
-    powershell()
+fn signed_installation(product: &Product) -> bool {
+    powershell(product)
         .and_then(|mut cmd| {
             cmd.arg(UPDATE_SCRIPT)
                 .env_remove("CHROMA_PACKAGE")
@@ -174,23 +258,26 @@ pub struct Ready {
     recorder: u32,
 }
 
-pub fn prepare(release: Release) -> Result<Ready> {
+pub fn prepare(product: &Product, release: Release) -> Result<Ready> {
     let asset = release
         .package
         .ok_or("Open the GitHub release to update manually.")?;
     const DOWNLOAD_ERROR: &str = "Couldn’t download the installer. Try again.";
-    let mut response = client(180)
+    let mut response = client(product, 180)
         .get(&asset.url)
         .call()
         .map_err(|_| DOWNLOAD_ERROR)?;
     if response.status() != 200 {
-        return Err(DOWNLOAD_ERROR);
+        return Err(DOWNLOAD_ERROR.into());
     }
     let mut package = save_package(response.body_mut().as_reader(), asset.size)
         .map_err(|_| "Couldn’t save the complete installer. Check available disk space.")?;
-    const VERIFY_ERROR: &str = "Couldn’t verify the installer. Chroma hasn’t been changed.";
-    let mut worker = powershell()
-        .map_err(|_| VERIFY_ERROR)?
+    let verify_error = || {
+        let name = product.name;
+        format!("Couldn’t verify the installer. {name} hasn’t been changed.")
+    };
+    let mut worker = powershell(product)
+        .map_err(|_| verify_error())?
         .arg(UPDATE_SCRIPT)
         .env("CHROMA_PACKAGE", &package)
         .env("CHROMA_VERSION", release.version.to_string())
@@ -200,19 +287,22 @@ pub fn prepare(release: Release) -> Result<Ready> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|_| VERIFY_ERROR)?;
+        .map_err(|_| verify_error())?;
     let mut line = String::new();
-    BufReader::new(worker.stdout.take().ok_or(VERIFY_ERROR)?)
+    BufReader::new(worker.stdout.take().ok_or_else(verify_error)?)
         .read_line(&mut line)
-        .map_err(|_| VERIFY_ERROR)?;
+        .map_err(|_| verify_error())?;
     if line.trim() == "BUSY" {
-        return Err("Close other Chroma windows and the screenshot editor, then try again.");
+        return Err(format!(
+            "Close other {} windows and the screenshot editor, then try again.",
+            product.name
+        ));
     }
     let recorder = line
         .trim()
         .strip_prefix("READY ")
         .and_then(|s| s.parse().ok())
-        .ok_or(VERIFY_ERROR)?;
+        .ok_or_else(verify_error)?;
     // The helper holds a read lock and cleans up after installation or cancellation.
     package.disable_cleanup(true);
     Ok(Ready { worker, recorder })
@@ -229,7 +319,7 @@ impl Ready {
                 let mut pid = 0;
                 GetWindowThreadProcessId(window, Some(&mut pid));
                 if pid != self.recorder {
-                    return Err(STOP_ERROR);
+                    return Err(STOP_ERROR.into());
                 }
                 PostMessageW(
                     Some(window),
@@ -266,7 +356,11 @@ mod tests {
     }
 
     fn read(json: &Value) -> Result<Option<Release>> {
-        parse_release(&serde_json::to_vec(json).unwrap(), "0.1.9")
+        const PREVIOUS: Product = Product {
+            current: "0.1.9",
+            ..CHROMA
+        };
+        parse_releases(&serde_json::to_vec(json).unwrap(), &PREVIOUS)
     }
 
     #[test]
@@ -282,6 +376,51 @@ mod tests {
     }
 
     #[test]
+    fn native_ignores_other_tags() {
+        let release = |tag: &str, draft: bool| {
+            let mut json = fixture();
+            let name = format!("Chroma-Native-{}-windows-x64.msi", &tag[8..]);
+            let url = format!("https://github.com/{REPOSITORY}/releases/download/{tag}/{name}");
+            json["tag_name"] = json!(tag);
+            json["draft"] = json!(draft);
+            json["assets"][0]["name"] = json!(name);
+            json["assets"][0]["browser_download_url"] = json!(url);
+            json
+        };
+        let mut other = fixture();
+        other["tag_name"] = json!("v9.0.0");
+        let mut untagged = fixture();
+        untagged["tag_name"] = json!("9.0.0");
+        let list = json!([
+            other,
+            untagged,
+            release("native-v0.2.0-beta.1", false),
+            release("native-v0.3.0", false),
+            release("native-v0.2.0", false),
+            release("native-v0.4.0", true),
+        ]);
+        let newest = |current| {
+            let data = serde_json::to_vec(&list).unwrap();
+            parse_releases(&data, &chroma_native(current)).unwrap()
+        };
+        let unreadable = json!([release("native-vnext", false)]);
+        let data = serde_json::to_vec(&unreadable).unwrap();
+        assert!(parse_releases(&data, &chroma_native("0.1.0")).is_err());
+        let release = newest("0.1.0").unwrap();
+        assert_eq!(release.version, Version::new(0, 3, 0));
+        assert!(release.can_install());
+        assert_eq!(newest("0.3.0"), None);
+        assert_eq!(parse_releases(b"[]", &chroma_native("0.1.0")), Ok(None));
+    }
+
+    #[test]
+    fn the_current_app_never_offers_a_native_release() {
+        let mut json = fixture();
+        json["tag_name"] = json!("native-v9.0.0");
+        assert!(!matches!(read(&json), Ok(Some(_))));
+    }
+
+    #[test]
     fn rejects_unpublished_and_malformed_metadata() {
         for field in ["draft", "prerelease"] {
             let mut json = fixture();
@@ -291,7 +430,7 @@ mod tests {
         let mut json = fixture();
         json["tag_name"] = json!("v1.2.3/../../external");
         assert!(read(&json).is_err());
-        assert!(parse_release(b"{}", CURRENT).is_err());
+        assert!(parse_releases(b"{}", &CHROMA).is_err());
     }
 
     #[test]
@@ -333,6 +472,7 @@ mod tests {
 
     #[test]
     fn uninstalled_executables_never_offer_in_place_updates() {
-        assert!(!signed_installation());
+        assert!(!signed_installation(&CHROMA));
+        assert!(!signed_installation(&chroma_native("0.1.0")));
     }
 }

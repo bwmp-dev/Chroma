@@ -23,7 +23,7 @@ use super::hover;
 use super::keys::{self, Command, Focus};
 use super::library::{self as grid, Library};
 use super::mixer::{self, Mix};
-use super::settings::{self, Section, Settings, Step};
+use super::settings::{self, Section, Settings, Step, UpdateEvent};
 use super::share::{self, Share, Target};
 use super::source::{self, Source};
 
@@ -192,6 +192,9 @@ pub struct Shell {
     source: Source,
     notices: Notices,
     saving_clip: bool,
+    /// How many copies, exports and uploads are being made.
+    outputs: u32,
+    update_timer: Option<ComponentTimer>,
     library: Library,
     /// Covers the library page while a clip is open.
     details: Details,
@@ -307,6 +310,8 @@ impl Component for Shell {
             source: Source::default(),
             notices: Notices::default(),
             saving_clip: false,
+            outputs: 0,
+            update_timer: None,
             library: Library::new(
                 context.callback(|action| Message::Library(grid::Event::Card(action))),
             ),
@@ -370,6 +375,7 @@ impl Component for Shell {
         }
         match message {
             Message::Opened => {
+                self.update_settings(settings::Event::Update(UpdateEvent::Check), context);
                 let (ask, sender) = (Rc::clone(&self.ask), context.sender());
                 _ = context.run_window(move |window| {
                     closing::intercept(window.as_raw(), ask, move || {
@@ -530,6 +536,7 @@ impl Component for Shell {
             }
             Message::Details(event) => self.update_details(event, context),
             Message::Trimmed(opened, clip, result) => {
+                self.outputs -= 1;
                 let saved = result.is_ok();
                 let (clip, result) = match result {
                     Ok((copy, seconds)) => {
@@ -545,11 +552,13 @@ impl Component for Shell {
                 }
             }
             Message::MixCopied(clip, result) => {
+                self.outputs -= 1;
                 let action = Action::Clip(ClipAction::Copy);
                 self.notices.finish(action, Some(clip), result.map(Some));
                 self.update_library(grid::Event::Session(session::Event::Refresh), context);
             }
             Message::Shared(opened, share, result) => {
+                self.outputs -= 1;
                 if !share.stop.is_stopped() {
                     let result = result.map(Some).map_err(|e| match share.target {
                         Target::Discord(_) => format!("Couldn't make a copy for Discord: {e}"),
@@ -561,6 +570,7 @@ impl Component for Shell {
                 self.update_library(grid::Event::Session(session::Event::Refresh), context);
             }
             Message::Restored(opened, clip, result) => {
+                self.outputs -= 1;
                 let size = result.as_ref().ok().copied();
                 self.notices
                     .finish(Action::Audio, Some(clip), result.map(|_| None));
@@ -568,6 +578,7 @@ impl Component for Shell {
                 self.update_library(grid::Event::Session(session::Event::Refresh), context);
             }
             Message::Finished(opened, output, clip, result) => {
+                self.outputs -= 1;
                 self.finished(opened, output, clip, result, context);
             }
             Message::CloseRequested => _ = context.close_window(),
@@ -776,6 +787,22 @@ impl Shell {
                 self.levels_timer = Some(context.set_timeout(settings::LEVELS_INTERVAL, due));
                 continue;
             }
+            if work == settings::Work::WaitToCheckForUpdate {
+                let check = settings::Event::Update(UpdateEvent::Check);
+                let check = Message::Settings(check);
+                self.update_timer = Some(context.set_timeout(settings::CHECK_INTERVAL, check));
+                continue;
+            }
+            if work == settings::Work::InstallUpdate {
+                let idle = self.page == Page::Settings
+                    && self.details.path().is_none()
+                    && self.outputs == 0
+                    && !self.saving_clip;
+                if self.settings.install_update(idle) {
+                    _ = context.close_window();
+                }
+                continue;
+            }
             let owner = self.owner;
             context
                 .spawn_background(move |_| Message::Settings(settings::run(work, APP_NAME, owner)));
@@ -890,6 +917,7 @@ impl Shell {
                         self.notices.0.remove(&Action::Share);
                     }
                     let owner = self.owner;
+                    self.outputs += 1;
                     context.spawn_background(move |_| {
                         let result = annotate::run(output, picture, &clip, owner);
                         let result = result.map_err(|e| format!("{e:#}"));
@@ -919,6 +947,7 @@ impl Shell {
                     load(id, Box::new(move || details::decode_strip(&path, seconds)));
                 }
                 details::Work::Trim(opened, path, mix, range) => {
+                    self.outputs += 1;
                     context.spawn_background(move |_| {
                         let result = details::save_copy(&path, mix.as_ref(), range);
                         Message::Trimmed(opened, path, result)
@@ -947,6 +976,7 @@ impl Shell {
                     self.update_library(grid::Event::Card(CardAction::Copy(path)), context);
                 }
                 details::Work::CopyMix(path, mix) => {
+                    self.outputs += 1;
                     context.spawn_background(move |_| {
                         let result = details::copy_mix(&path, &mix);
                         Message::MixCopied(path, result)
@@ -955,6 +985,7 @@ impl Shell {
                 details::Work::Share(opened, share) => {
                     self.notices.0.remove(&Action::Share);
                     let completion = context.completion();
+                    self.outputs += 1;
                     context.spawn_background(move |_| {
                         let result = share.run(|progress| {
                             _ = completion.clone().complete_with(move || {
@@ -965,6 +996,7 @@ impl Shell {
                     });
                 }
                 details::Work::Restore(opened, path, keep) => {
+                    self.outputs += 1;
                     context.spawn_background(move |_| {
                         let result = details::restore(&path, keep.as_deref());
                         Message::Restored(opened, path, result)
@@ -1050,10 +1082,27 @@ impl Shell {
 
     fn navigation_item(&self, key: &str, icon: Symbol) -> NavigationViewItem {
         let page = Page::from_key(key).expect("navigation keys name a page");
+        let updated = page == Page::Settings && self.settings.updates().is_available();
         NavigationViewItem::new()
             .tag(key)
             .icon(icon)
-            .content(page.title())
+            .content(if updated {
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(8.0)
+                    .children((
+                        TextBlock::new().text(page.title()),
+                        InfoBadge::new().vertical_alignment(VerticalAlignment::Center),
+                    ))
+                    .into()
+            } else {
+                View::from(page.title())
+            })
+            .automation_name(if updated {
+                "Settings, update available"
+            } else {
+                page.title()
+            })
             .is_selected(page == self.page && self.details.path().is_none())
     }
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::update;
+use ::library::update::{self, CHROMA};
 
 #[derive(Default)]
 pub(super) struct Updates {
@@ -35,7 +35,7 @@ impl SettingsPanel {
         self.updates.message = Some("Checking GitHub for updates…".into());
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx.background_spawn(async { update::check() }).await;
+            let result = cx.background_spawn(async { update::check(&CHROMA) }).await;
             this.update(cx, |panel, cx| {
                 panel.updates.busy = false;
                 panel.updates.message = match result {
@@ -69,7 +69,7 @@ impl SettingsPanel {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { update::prepare(offer) })
+                .background_spawn(async move { update::prepare(&CHROMA, offer) })
                 .await;
             this.update(cx, |panel, cx| match result {
                 Ok(ready) => {
@@ -108,7 +108,7 @@ impl SettingsPanel {
         let dirty = install && (self.applying || self.is_dirty(cx));
         let title = match offer {
             Some(r) => format!("Chroma {} available", r.version),
-            None => format!("Chroma {}", update::CURRENT),
+            None => format!("Chroma {}", CHROMA.current),
         };
         let description = if dirty {
             "Apply or revert your changes before updating.".into()

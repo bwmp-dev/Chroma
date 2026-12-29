@@ -1,4 +1,4 @@
-. "$root\crates\desktop\src\signing.ps1"
+. "$root\crates\library\src\signing.ps1"
 $signing = $SigningThumbprint -or $TimestampUrl -or $ArtifactSigningMetadata
 if ($ArtifactSigningMetadata) {
     if ($SigningThumbprint -or $TimestampUrl) { throw 'Choose either Artifact Signing or a local certificate.' }

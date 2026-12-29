@@ -5,8 +5,6 @@ mod details;
 mod hover;
 mod preview;
 mod settings;
-#[cfg(windows)]
-mod update;
 
 use std::borrow::Cow;
 
