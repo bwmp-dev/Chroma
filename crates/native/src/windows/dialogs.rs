@@ -29,15 +29,7 @@ pub enum Dialog {
     Leave(Loss),
 }
 
-/// What leaving a page stops or discards.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Loss {
-    Marks,
-    Export,
-    Upload,
-    MarksAndUpload,
-    Settings,
-}
+pub use crate::shared::leaving::Loss;
 
 #[derive(Default)]
 pub struct Dialogs {

@@ -57,14 +57,14 @@ impl Uploader {
         Self::new(config)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(super) fn from_saved(saved: &str) -> Result<Self> {
         let config = serde_json::from_str(saved)
             .map_err(|_| anyhow!("The saved uploader is damaged. Connect it again."))?;
         Self::new(config)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(super) fn to_saved(&self) -> Result<Vec<u8>> {
         let mut config = serde_json::to_value(&self.config)?;
         if let Some(fields) = config.as_object_mut() {

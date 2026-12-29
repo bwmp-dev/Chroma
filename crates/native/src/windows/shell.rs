@@ -14,18 +14,19 @@ use media::player::{Player, PlayerEvent};
 use protocol::{Mode, SourceChoice, WindowTarget};
 use windows_reactor::*;
 
-use super::annotate::{self, Change, Done, Output, Owner};
+use super::annotate::{self, Change, Done, Output};
 use super::card::CardAction;
 use super::closing;
-use super::details::{self, Details, Loaded};
+use super::details::{self, Details, Elements, Loaded};
 use super::dialogs::{self, Dialog, Loss};
+use super::files::{self, Owner};
 use super::hover;
 use super::keys::{self, Command, Focus};
 use super::library::{self as grid, Library};
 use super::mixer::{self, Mix};
-use super::settings::{self, Section, Settings, Step, UpdateEvent};
-use super::share::{self, Share, Target};
+use super::settings::{self, Buttons, Section, Settings, Step, UpdateEvent};
 use super::source::{self, Source};
+use crate::shared::share::Share;
 
 const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -198,6 +199,7 @@ pub struct Shell {
     library: Library,
     /// Covers the library page while a clip is open.
     details: Details,
+    elements: Elements,
     /// With the mix it plays, whose file can only be deleted after the player is closed.
     player: Option<(Player, Option<Mix>)>,
     /// Started again by each change of an audio level.
@@ -209,6 +211,7 @@ pub struct Shell {
     /// Whether to ask before the window closes.
     ask: Rc<Cell<bool>>,
     settings: Settings,
+    settings_buttons: Buttons,
     narrow: bool,
     /// Whether the user opened the pane while it is hidden at narrow widths.
     pane_open: bool,
@@ -316,12 +319,14 @@ impl Component for Shell {
                 context.callback(|action| Message::Library(grid::Event::Card(action))),
             ),
             details: Details::default(),
+            elements: Elements::default(),
             player: None,
             mix_timer: None,
             leaving: None,
             owner: None,
             ask: Rc::default(),
             settings: Settings::default(),
+            settings_buttons: Buttons::default(),
             narrow: false,
             pane_open: false,
             status_timer: None,
@@ -538,14 +543,9 @@ impl Component for Shell {
             Message::Trimmed(opened, clip, result) => {
                 self.outputs -= 1;
                 let saved = result.is_ok();
-                let (clip, result) = match result {
-                    Ok((copy, seconds)) => {
-                        let label = recorder::saved_label(&copy);
-                        (copy, Ok(Some(format!("{label} ({seconds:.1} s)"))))
-                    }
-                    Err(e) => (clip, Err(format!("Couldn't save the copy: {e}"))),
-                };
-                self.notices.finish(Action::SaveCopy, Some(clip), result);
+                let (clip, result) = details::describe_copy(clip, result);
+                self.notices
+                    .finish(Action::SaveCopy, Some(clip), result.map(Some));
                 self.update_details(details::Event::Trimmed(opened, saved), context);
                 if saved {
                     self.update_library(grid::Event::Session(session::Event::Refresh), context);
@@ -560,10 +560,7 @@ impl Component for Shell {
             Message::Shared(opened, share, result) => {
                 self.outputs -= 1;
                 if !share.stop.is_stopped() {
-                    let result = result.map(Some).map_err(|e| match share.target {
-                        Target::Discord(_) => format!("Couldn't make a copy for Discord: {e}"),
-                        Target::Upload => format!("Couldn't upload the clip: {e}"),
-                    });
+                    let result = result.map(Some).map_err(|e| share.target.failure(&e));
                     self.notices.finish(Action::Share, Some(share.path), result);
                     self.update_details(details::Event::Shared(opened), context);
                 }
@@ -585,7 +582,8 @@ impl Component for Shell {
             Message::Settings(event) => self.update_settings(event, context),
             Message::FocusSettings => {
                 if self.page == Page::Settings {
-                    _ = self.settings.focus_target().request_focus();
+                    let buttons = &self.settings_buttons;
+                    _ = buttons.focus_target(&self.settings).request_focus();
                 }
             }
         }
@@ -680,7 +678,7 @@ impl Component for Shell {
             );
         let focus = if self.library.dialogs().is_open() {
             Focus::Dialog
-        } else if self.settings.is_recording() {
+        } else if self.settings.recording.is_some() {
             Focus::Recording
         } else {
             Focus::Elsewhere
@@ -759,6 +757,9 @@ impl Shell {
     }
 
     fn update_details(&mut self, event: details::Event, context: &ComponentContext<Self>) {
+        if matches!(event, details::Event::Mark(Change::Press(..))) {
+            _ = self.elements.picture.request_focus();
+        }
         let work = self.details.handle(event);
         self.run_details(work, context);
     }
@@ -822,20 +823,12 @@ impl Shell {
     /// Asks before leaving only for as long as something would be lost.
     fn follow_leaving(&mut self) {
         let details = &self.details;
-        let sharing = details.is_sharing();
-        let marks = details.has_unsaved_marks();
         let settings = self.settings.has_pending();
-        self.ask.set(sharing || marks || settings);
+        self.ask.set(Loss::of(details, settings, true).is_some());
         let Some(message) = &self.leaving else {
             return;
         };
-        let loss = match (sharing && message.leaves(false), marks) {
-            (false, false) => settings.then_some(Loss::Settings),
-            (false, true) => Some(Loss::Marks),
-            (true, true) => Some(Loss::MarksAndUpload),
-            (true, false) if details.is_uploading() => Some(Loss::Upload),
-            (true, false) => Some(Loss::Export),
-        };
+        let loss = Loss::of(details, settings, message.leaves(false));
         let dialogs = self.library.dialogs_mut();
         if let Some(loss) = loss {
             dialogs.interrupt(Dialog::Leave(loss));
@@ -864,22 +857,7 @@ impl Shell {
             Output::Copy => Action::Clip(ClipAction::Copy),
             Output::Upload => Action::Share,
         };
-        let mut about = clip;
-        let result = match result {
-            Ok(None) => Ok(None),
-            Ok(Some(Done::Saved(path))) => {
-                let label = recorder::saved_label(&path);
-                about = path;
-                Ok(Some(label))
-            }
-            Ok(Some(Done::Copied)) => Ok(Some("Copied the screenshot".into())),
-            Ok(Some(Done::Uploaded(link))) => Ok(Some(share::copy_link("screenshot", &link))),
-            Err(e) => Err(match output {
-                Output::Save | Output::SaveAs => format!("Couldn't save the copy: {e}"),
-                Output::Copy => format!("Couldn't copy the screenshot: {e}"),
-                Output::Upload => format!("Couldn't upload the screenshot: {e}"),
-            }),
-        };
+        let (about, result) = annotate::describe(output, clip, result);
         self.notices.finish(action, Some(about), result);
         self.update_details(details::Event::Finished(opened, output, done), context);
         if done && matches!(output, Output::Save | Output::SaveAs) {
@@ -919,14 +897,22 @@ impl Shell {
                     let owner = self.owner;
                     self.outputs += 1;
                     context.spawn_background(move |_| {
-                        let result = annotate::run(output, picture, &clip, owner);
+                        let result = annotate::run(output, picture, &clip, |what| {
+                            files::choose(what, owner)
+                        });
                         let result = result.map_err(|e| format!("{e:#}"));
                         Message::Finished(opened, output, clip, result)
                     });
                 }
                 details::Work::OpenPlayer(id, path, mix, tracks) => {
                     let path = mix.as_ref().map_or(path, Mix::path);
-                    match details::open_player(id, path, tracks, context.completion()) {
+                    let completion = context.completion();
+                    let send = move |event: details::Delivery| {
+                        completion
+                            .clone()
+                            .complete_with(move || Message::Details(event()))
+                    };
+                    match details::open_player(id, path, tracks, send) {
                         Ok(player) => self.player = Some((player, mix)),
                         Err(e) => {
                             let error = Loaded::Player(PlayerEvent::Error(e));
@@ -964,12 +950,7 @@ impl Shell {
                     });
                 }
                 details::Work::MixProblem(error) => {
-                    let result = error.map_or(Ok(None), |e| {
-                        Err(format!(
-                            "Couldn't change the audio levels: {e}. Reset them to use the \
-                             original audio."
-                        ))
-                    });
+                    let result = error.map_or(Ok(None), |e| Err(mixer::failure(&e)));
                     self.notices.finish(Action::Audio, None, result);
                 }
                 details::Work::Copy(path) => {
@@ -1062,7 +1043,7 @@ impl Shell {
                 grid::Work::ChooseFolder => {
                     let owner = self.owner;
                     context.spawn_background(move |_| {
-                        let folder = annotate::choose_folder("Move to folder", owner);
+                        let folder = files::choose_folder("Move to folder", owner);
                         Message::Library(grid::Event::Folder(folder))
                     });
                 }
@@ -1119,7 +1100,7 @@ impl Shell {
     fn page(&self, context: &mut ViewContext<Self>) -> View {
         let open = self.details.path();
         let favorite = open.is_some_and(|path| self.library.is_favorite(path));
-        if let Some((heading, content)) = self.details.view(favorite, context) {
+        if let Some((heading, content)) = self.details.view(&self.elements, favorite, context) {
             let mut header = vec![keyed("details heading", heading)];
             header.extend(self.info_bars(context));
             return page_grid()
@@ -1161,7 +1142,9 @@ impl Shell {
                 Page::Library(_) => title(self.page.title())
                     .text_trimming(TextTrimming::CharacterEllipsis)
                     .into(),
-                Page::Settings => settings::heading(&self.settings, context),
+                Page::Settings => {
+                    settings::heading(&self.settings, &self.settings_buttons, context)
+                }
             };
             keyed("heading", row(heading, commands.into()))
         }];
@@ -1187,13 +1170,14 @@ impl Shell {
                 let running = !matches!(self.recorder.state, RecorderState::NotRunning);
                 let run = context.callback(Message::Key);
                 let content = page.rows([GridLength::Auto, GridLength::STAR, GridLength::Auto]);
-                let bar = settings::bar(&self.settings, running, context).map(|bar| {
-                    let bar = Border::new()
-                        .max_width(SETTINGS_WIDTH)
-                        .margin(Thickness::new(0.0, 8.0, 0.0, 16.0))
-                        .content(bar);
-                    keyed("bar", bar)
-                });
+                let bar = settings::bar(&self.settings, &self.settings_buttons, running, context)
+                    .map(|bar| {
+                        let bar = Border::new()
+                            .max_width(SETTINGS_WIDTH)
+                            .margin(Thickness::new(0.0, 8.0, 0.0, 16.0))
+                            .content(bar);
+                        keyed("bar", bar)
+                    });
                 let section = self.settings.section();
                 let content = content.children((
                     header.max_width(SETTINGS_WIDTH),
@@ -1210,6 +1194,7 @@ impl Shell {
                                 .padding(Thickness::new(0.0, 20.0, 0.0, PAGE_MARGIN))
                                 .content(settings::page(
                                     &self.settings,
+                                    &self.settings_buttons,
                                     &self.recorder.state,
                                     context,
                                 )),)),
@@ -1217,7 +1202,7 @@ impl Shell {
                     )]),
                     Grid::new().grid_row(2).keyed_children(bar),
                 ));
-                let focus = if self.settings.is_recording() {
+                let focus = if self.settings.recording.is_some() {
                     Focus::Recording
                 } else {
                     Focus::Settings

@@ -4,6 +4,7 @@ use std::process::ExitCode;
 
 #[cfg(target_os = "linux")]
 mod gnome;
+mod shared;
 #[cfg(windows)]
 mod windows {
     mod annotate;
@@ -11,12 +12,12 @@ mod windows {
     mod closing;
     mod details;
     mod dialogs;
+    mod files;
     mod hover;
     mod keys;
     mod library;
     mod mixer;
     mod settings;
-    mod share;
     pub mod shell;
     mod source;
     mod surface;

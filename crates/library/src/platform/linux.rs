@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -95,13 +95,25 @@ pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
 pub fn copy_to_clipboard(path: &Path) -> io::Result<()> {
     let uri = url::Url::from_file_path(std::fs::canonicalize(path)?)
         .map_err(|()| io::Error::other("invalid file path"))?;
+    copy("text/uri-list", format!("{uri}\r\n").as_bytes())
+}
+
+pub fn copy_text(text: &str) -> io::Result<()> {
+    copy("text/plain;charset=utf-8", text.as_bytes())
+}
+
+pub fn copy_png(png: &[u8]) -> io::Result<()> {
+    copy("image/png", png)
+}
+
+fn copy(kind: &str, data: &[u8]) -> io::Result<()> {
     let mut command = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         let mut command = Command::new("wl-copy");
-        command.args(["--type", "text/uri-list"]);
+        command.args(["--type", kind]);
         command
     } else {
         let mut command = Command::new("xclip");
-        command.args(["-selection", "clipboard", "-t", "text/uri-list"]);
+        command.args(["-selection", "clipboard", "-t", kind]);
         command
     };
     let mut child = command
@@ -118,15 +130,21 @@ pub fn copy_to_clipboard(path: &Path) -> io::Result<()> {
         .stdin
         .take()
         .ok_or_else(|| io::Error::other("clipboard helper has no input"))?
-        .write_all(format!("{uri}\r\n").as_bytes());
+        .write_all(data);
     if write.is_err() {
         let _ = child.kill();
     }
-    let output = child.wait_with_output()?;
+    let status = child.wait()?;
     write?;
-    if !output.status.success() {
+    if !status.success() {
+        // On success a background copy of the helper keeps this pipe open until
+        // something else is copied.
+        let mut message = Vec::new();
+        if let Some(mut errors) = child.stderr.take() {
+            errors.read_to_end(&mut message)?;
+        }
         return Err(io::Error::other(
-            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            String::from_utf8_lossy(&message).trim().to_owned(),
         ));
     }
     Ok(())

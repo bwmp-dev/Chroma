@@ -7,8 +7,8 @@ use anyhow::{Result, ensure};
 use chroma_overlay::upload::Account;
 use library::clips;
 use library::editing::encode_for_sharing;
-use library::platform;
 
+use super::clipboard;
 use super::mixer::Mix;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -72,9 +72,19 @@ pub enum Progress {
     Uploading,
 }
 
+impl Target {
+    /// What to tell the user when it fails.
+    pub fn failure(self, error: &str) -> String {
+        match self {
+            Self::Discord(_) => format!("Couldn't make a copy for Discord: {error}"),
+            Self::Upload => format!("Couldn't upload the clip: {error}"),
+        }
+    }
+}
+
 /// Returns what to tell the user about something uploaded.
 pub fn copy_link(kind: &str, link: &str) -> String {
-    match platform::copy_text(link) {
+    match clipboard::copy_text(link) {
         Ok(()) => format!("Uploaded the {kind} and copied its link."),
         Err(_) => format!("Uploaded the {kind}, but couldn't copy its link: {link}"),
     }
@@ -105,7 +115,7 @@ impl Share {
         let shared = match self.target {
             Target::Discord(megabytes) => self.copy(megabytes, progress).map(|(copy, bytes)| {
                 let size = bytes as f64 / 1_000_000.0;
-                match clips::copy_to_clipboard(&copy) {
+                match clipboard::copy_file(&copy) {
                     Ok(()) => {
                         format!("Made a {size:.1} MB copy and copied it. Paste it into Discord.")
                     }

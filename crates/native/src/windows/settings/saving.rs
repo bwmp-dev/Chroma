@@ -2,13 +2,14 @@ use std::rc::Rc;
 
 use library::config::Field;
 use library::platform;
-use protocol::{SAVE_SHORTCUT_LABEL, SHORTCUT_LABELS, SaveShortcut};
+use protocol::{SAVE_SHORTCUT_LABEL, SHORTCUT_LABELS};
 use windows_reactor::*;
 
 use super::super::shell::{Message, Shell};
 use super::rows::{beside, caption, number, row, switch};
 use super::voice::REMOVE_GLYPH;
 use super::{Edit, Event, Form, Settings};
+use crate::shared::settings::saving::*;
 
 const REPLAY_GLYPH: &str = "\u{E916}";
 const KEYBOARD_GLYPH: &str = "\u{E765}";
@@ -19,17 +20,9 @@ const SCREENSHOT_GLYPH: &str = "\u{E722}";
 const FOLDER_GLYPH: &str = "\u{E8B7}";
 const SIZE_GLYPH: &str = "\u{EDA2}";
 const AGE_GLYPH: &str = "\u{E787}";
-
 const SETUP_GLYPH: &str = "\u{E90F}";
-
-const RECORDING_HINT: &str = "Press a shortcut or Esc to cancel.";
-
 const SHORTCUT_WIDTH: f64 = 176.0;
 const RECORD_WIDTH: f64 = 104.0;
-
-const DEFAULT_SIZE_LIMIT: u32 = 100;
-const DEFAULT_AGE_LIMIT: u32 = 30;
-
 const PAUSE: u32 = 0x13;
 const PRINT_SCREEN: VirtualKey = VirtualKey(0x2C);
 const SCROLL_LOCK: u32 = 0x91;
@@ -77,83 +70,6 @@ fn recorded(key: VirtualKey, modifiers: InputModifiers) -> Event {
         Event::StopRecording
     } else {
         Event::Recorded(shortcut_text(key, modifiers))
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShortcutKey {
-    /// Index into `SHORTCUT_LABELS`.
-    Main(usize),
-    Record,
-    Extra(usize),
-}
-
-impl ShortcutKey {
-    pub fn field(self) -> Field {
-        match self {
-            Self::Main(index) => Field::Shortcut(index),
-            Self::Record => Field::RecordShortcut,
-            Self::Extra(_) => Field::ExtraShortcuts,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ShortcutText {
-    pub hotkey: String,
-    pub seconds: String,
-}
-
-impl From<&SaveShortcut> for ShortcutText {
-    fn from(shortcut: &SaveShortcut) -> Self {
-        Self {
-            hotkey: shortcut.hotkey.clone(),
-            seconds: shortcut.seconds.map(|s| s.to_string()).unwrap_or_default(),
-        }
-    }
-}
-
-pub fn parse(texts: &[ShortcutText]) -> Result<Vec<SaveShortcut>, String> {
-    let texts = texts
-        .iter()
-        .map(|text| (text.hotkey.trim(), text.seconds.trim()));
-    let shortcuts = texts
-        .filter(|text| *text != ("", ""))
-        .map(|(hotkey, text)| {
-            let seconds = match text {
-                "" => None,
-                seconds => Some(seconds.parse().map_err(|_| {
-                    format!("{SAVE_SHORTCUT_LABEL} length must be a whole number of seconds.")
-                })?),
-            };
-            Ok(SaveShortcut {
-                hotkey: hotkey.into(),
-                seconds,
-            })
-        });
-    shortcuts.collect()
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum ExtraEdit {
-    Add,
-    Remove(usize),
-    Hotkey(usize, String),
-    Seconds(usize, String),
-}
-
-impl ExtraEdit {
-    pub fn apply(self, shortcuts: &mut Vec<ShortcutText>) {
-        match self {
-            Self::Add => shortcuts.push(ShortcutText::default()),
-            Self::Remove(index) if index < shortcuts.len() => _ = shortcuts.remove(index),
-            Self::Hotkey(index, text) if index < shortcuts.len() => shortcuts[index].hotkey = text,
-            Self::Seconds(index, text) if index < shortcuts.len() => {
-                shortcuts[index].seconds = text;
-            }
-            // A removed row may still report its text.
-            Self::Remove(_) | Self::Hotkey(..) | Self::Seconds(..) => {}
-        }
     }
 }
 
@@ -547,34 +463,5 @@ mod tests {
             assert!(protocol::canonical_hotkey(&text).is_ok(), "{text}");
         }
         assert_eq!(shortcut_text(VirtualKey::ENTER, InputModifiers::NONE), None);
-    }
-
-    #[test]
-    fn empty_extra_shortcuts_are_left_out_and_lengths_are_optional() {
-        let text = |hotkey: &str, seconds: &str| ShortcutText {
-            hotkey: hotkey.into(),
-            seconds: seconds.into(),
-        };
-        let parsed = parse(&[text(" F7 ", " 20 "), text(" ", ""), text("F8", "")]);
-        let expected = [("F7", Some(20)), ("F8", None)].map(|(hotkey, seconds)| SaveShortcut {
-            hotkey: hotkey.into(),
-            seconds,
-        });
-        assert_eq!(parsed.unwrap(), expected);
-        // Without a shortcut, a length is a mistake to point out.
-        assert_eq!(parse(&[text("", "20")]).unwrap().len(), 1);
-        let error = parse(&[text("F7", "long")]).unwrap_err();
-        assert_eq!(
-            library::config::field_for_error(&error),
-            Some(Field::ExtraShortcuts)
-        );
-    }
-
-    #[test]
-    fn a_removed_extra_shortcut_reports_nothing() {
-        let mut shortcuts = vec![ShortcutText::default()];
-        ExtraEdit::Remove(0).apply(&mut shortcuts);
-        ExtraEdit::Hotkey(0, "F7".into()).apply(&mut shortcuts);
-        assert!(shortcuts.is_empty());
     }
 }

@@ -6,6 +6,9 @@ use std::path::Path;
 
 #[cfg(windows)]
 mod credentials;
+#[cfg(target_os = "linux")]
+#[path = "upload/keyring.rs"]
+mod credentials;
 mod sharex;
 mod twink;
 #[cfg(not(windows))]
@@ -46,7 +49,7 @@ impl Provider {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn from_saved(saved: &str) -> Result<Self> {
         Ok(if saved.starts_with('{') {
             Self::ShareX(Box::new(sharex::Uploader::from_saved(saved)?))
@@ -55,7 +58,7 @@ impl Provider {
         })
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn to_saved(&self) -> Result<Vec<u8>> {
         match self {
             Self::Twink(twink) => Ok(twink.auth.as_bytes().to_vec()),
@@ -104,6 +107,14 @@ fn parse_profiles(bytes: &[u8]) -> Result<Vec<Value>> {
 #[cfg(not(windows))]
 fn profile_path() -> PathBuf {
     protocol::config_path().with_file_name("uploader-path")
+}
+
+#[cfg(not(windows))]
+fn forget_profile_path() -> Result<()> {
+    match fs::remove_file(profile_path()) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
 }
 
 fn client() -> Agent {
@@ -253,15 +264,15 @@ pub struct Account {
 impl Account {
     pub fn find() -> Result<Option<Self>> {
         let account = |provider, saved| Self { provider, saved };
-        #[cfg(windows)]
-        if let Some(saved) = credentials::load()? {
-            return Ok(Some(account(Provider::from_saved(&saved)?, true)));
-        }
         #[cfg(not(windows))]
         match fs::read_to_string(profile_path()) {
             Ok(path) => return Ok(Some(account(Provider::import(Path::new(&path))?, true))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => bail!("Could not read the configured uploader path."),
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(saved) = credentials::load()? {
+            return Ok(Some(account(Provider::from_saved(&saved)?, true)));
         }
         if let Some(path) =
             env::var_os("CHROMA_SHAREX_CONFIG").or_else(|| env::var_os("JTP_SHAREX_CONFIG"))
@@ -281,7 +292,7 @@ impl Account {
         Self::find()?.context(NOT_CONNECTED)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub fn connect(key: &str) -> Result<Connection> {
         let key = key.trim();
         let key = key.strip_prefix("Bearer ").unwrap_or(key);
@@ -292,6 +303,8 @@ impl Account {
         };
         let connection = account.check()?;
         credentials::save(account.provider.to_saved()?)?;
+        #[cfg(not(windows))]
+        forget_profile_path()?;
         Ok(connection)
     }
 
@@ -317,14 +330,11 @@ impl Account {
     }
 
     pub fn forget() -> Result<()> {
-        #[cfg(windows)]
-        return credentials::forget();
         #[cfg(not(windows))]
-        match fs::remove_file(profile_path()) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.into()),
-        }
+        forget_profile_path()?;
+        #[cfg(any(windows, target_os = "linux"))]
+        credentials::forget()?;
+        Ok(())
     }
 
     pub fn connection(&self) -> Connection {
@@ -472,7 +482,7 @@ mod tests {
         assert!(twink_profile(&[other(), twink()]).unwrap().is_some());
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn saved_connections_open_the_same_service() {
         for (config, name) in [

@@ -1,4 +1,3 @@
-#[cfg(windows)]
 pub mod audio_test;
 pub mod batch;
 pub mod browse;
@@ -17,5 +16,4 @@ pub mod recorder;
 pub mod selection;
 pub mod session;
 pub mod thumbnail;
-#[cfg(windows)]
 pub mod update;
