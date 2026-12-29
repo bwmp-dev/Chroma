@@ -41,15 +41,17 @@ pub fn apply(config: Config) -> Result<(Config, &'static str), String> {
 }
 
 /// Changes the newest settings and applies them, so changes made elsewhere are kept. Saves
-/// nothing if the settings can't be read.
-pub fn edit(change: impl FnOnce(&mut Config)) -> Result<(Config, &'static str), String> {
+/// nothing if the settings can't be read or the change fails.
+pub fn edit(
+    change: impl FnOnce(&mut Config) -> Result<(), String>,
+) -> Result<(Config, &'static str), String> {
     edit_at(&protocol::config_path(), &protocol::send, change)
 }
 
 fn edit_at(
     file: &Path,
     send: Send,
-    change: impl FnOnce(&mut Config),
+    change: impl FnOnce(&mut Config) -> Result<(), String>,
 ) -> Result<(Config, &'static str), String> {
     let mut config = match send(&Request::GetConfig) {
         Ok(Response::Config(config)) => config,
@@ -59,7 +61,7 @@ fn edit_at(
             .map_err(|e| format!("Couldn't read the config file: {e}"))?,
         Err(e) => return Err(format!("Couldn't reach the recorder: {e}")),
     };
-    change(&mut config);
+    change(&mut config)?;
     config.validate()?;
     apply_to(file, send, config)
 }
@@ -277,6 +279,13 @@ mod tests {
     use super::*;
     use protocol::WindowTarget;
 
+    fn set_fps(fps: u32) -> impl FnOnce(&mut Config) -> Result<(), String> {
+        move |config| {
+            config.fps = fps;
+            Ok(())
+        }
+    }
+
     fn no_recorder(_: &Request) -> io::Result<Response> {
         Err(io::ErrorKind::NotFound.into())
     }
@@ -294,7 +303,7 @@ mod tests {
         config.replay_seconds = 90;
         save(&config);
 
-        let (applied, _) = edit_at(&file, &no_recorder, |c| c.fps = 60).unwrap();
+        let (applied, _) = edit_at(&file, &no_recorder, set_fps(60)).unwrap();
 
         config.fps = 60;
         assert_eq!(applied, config);
@@ -320,7 +329,7 @@ mod tests {
             })
         };
 
-        edit_at(&file, &recorder, |c| c.fps = 30).unwrap();
+        edit_at(&file, &recorder, set_fps(30)).unwrap();
 
         assert_eq!((live.borrow().fps, live.borrow().replay_seconds), (30, 90));
         assert!(!file.exists());
@@ -331,7 +340,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let file = folder.path().join("config.json");
         fs::write(&file, "{\"fps\": 30,").unwrap();
-        assert!(edit_at(&file, &no_recorder, |c| c.fps = 60).is_err());
+        assert!(edit_at(&file, &no_recorder, set_fps(60)).is_err());
         assert_eq!(fs::read(&file).unwrap(), b"{\"fps\": 30,");
     }
 
@@ -340,8 +349,8 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let file = folder.path().join("config.json");
         let stuck = |_: &Request| Err(io::ErrorKind::TimedOut.into());
-        assert!(edit_at(&file, &stuck, |c| c.fps = 60).is_err());
-        let error = edit_at(&file, &no_recorder, |c| c.fps = 0).unwrap_err();
+        assert!(edit_at(&file, &stuck, set_fps(60)).is_err());
+        let error = edit_at(&file, &no_recorder, set_fps(0)).unwrap_err();
         assert_eq!(field_for_error(&error), Some(Field::FrameRate));
         assert!(!file.exists());
     }

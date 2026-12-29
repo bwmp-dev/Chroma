@@ -24,13 +24,14 @@ pub enum Dialog {
     Leave(Loss),
 }
 
-/// What leaving a clip's page stops or discards.
+/// What leaving a page stops or discards.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Loss {
     Marks,
     Export,
     Upload,
     MarksAndUpload,
+    Settings,
 }
 
 #[derive(Default)]
@@ -131,6 +132,12 @@ impl Dialogs {
                     Loss::Marks => (
                         "Discard your marks?",
                         "They aren't saved yet.",
+                        "Discard",
+                        "Keep editing",
+                    ),
+                    Loss::Settings => (
+                        "Discard your changes?",
+                        "They aren't applied yet.",
                         "Discard",
                         "Keep editing",
                     ),

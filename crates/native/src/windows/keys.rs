@@ -41,6 +41,8 @@ impl Command {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Focus {
     Dialog,
+    /// While a shortcut is recorded, which takes the keys itself.
+    Recording,
     Card,
     /// The favorite button of a card.
     Favorite,
@@ -58,6 +60,8 @@ pub enum Focus {
     Drawing,
     /// The text box on the screenshot.
     Text,
+    /// A settings page, whose controls have their own keys.
+    Settings,
     /// Anywhere else, such as while typing in the search box.
     Elsewhere,
 }
@@ -81,7 +85,7 @@ fn drawing_command(key: VirtualKey, modifiers: InputModifiers) -> Option<Command
 }
 
 fn command(key: VirtualKey, modifiers: InputModifiers, focus: Focus) -> Option<Command> {
-    if focus == Focus::Dialog {
+    if matches!(focus, Focus::Dialog | Focus::Recording) {
         return None;
     }
     let drawing = match drawing_command(key, modifiers) {
@@ -115,9 +119,9 @@ fn command(key: VirtualKey, modifiers: InputModifiers, focus: Focus) -> Option<C
         Focus::Commands => file || command == Command::Cancel,
         Focus::Player => !matches!(command, Command::Move(Direction::Up | Direction::Down)),
         Focus::Strip => !matches!(command, Command::Move(_)),
-        Focus::Trim => command == Command::Cancel,
+        Focus::Trim | Focus::Settings => command == Command::Cancel,
         Focus::Drawing => file || command == Command::Cancel,
-        Focus::Dialog | Focus::Text | Focus::Elsewhere => false,
+        Focus::Dialog | Focus::Recording | Focus::Text | Focus::Elsewhere => false,
     };
     runs.then_some(command)
 }
@@ -167,6 +171,22 @@ mod tests {
             assert_eq!(command(key, CONTROL, Focus::Card), Some(expected));
             assert_eq!(command(key, CONTROL, Focus::Elsewhere), Some(expected));
             assert_eq!(command(key, CONTROL, Focus::Dialog), None);
+        }
+    }
+
+    #[test]
+    fn recording_a_shortcut_takes_every_key() {
+        let settings = |key, modifiers| command(key, modifiers, Focus::Settings);
+        assert_eq!(settings(VirtualKey::ESCAPE, NONE), Some(Command::Cancel));
+        assert_eq!(settings(VirtualKey::DELETE, NONE), None);
+        assert_eq!(settings(VirtualKey::F, CONTROL), Some(Command::Search));
+        for (key, modifiers) in [
+            (VirtualKey::ESCAPE, NONE),
+            (VirtualKey::F, CONTROL),
+            (COMMA, CONTROL),
+            (VirtualKey::LEFT, InputModifiers::ALT),
+        ] {
+            assert_eq!(command(key, modifiers, Focus::Recording), None);
         }
     }
 
