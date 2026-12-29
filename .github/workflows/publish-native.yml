@@ -29,8 +29,10 @@ jobs:
             exit 1
           fi
           test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
-          name="Chroma-Native-${TAG#native-v}-windows-x64"
-          gh release download "$TAG" --dir dist --pattern "$name.*"
-          (cd dist && test "$(wc -l < "$name.sha256")" = 2 && sha256sum --check --strict "$name.sha256")
+          for platform in windows-x64 linux-x64; do
+            name="Chroma-Native-${TAG#native-v}-$platform"
+            gh release download "$TAG" --dir dist --pattern "$name.*"
+            (cd dist && test "$(wc -l < "$name.sha256")" = 2 && sha256sum --check --strict "$name.sha256")
+          done
           # Chroma updates itself from the latest release.
           gh release edit "$TAG" --draft=false --latest=false

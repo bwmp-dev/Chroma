@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Chroma Native
+Comment=Record, trim and share clips and screenshots
+Exec=chroma-native
+Icon=dev.bwmp.ChromaNative
+Terminal=false
+Categories=AudioVideo;Video;Recorder;GTK;GNOME;
+Keywords=clip;replay;recorder;screenshot;game;capture;
+StartupNotify=true
+StartupWMClass=dev.bwmp.ChromaNative

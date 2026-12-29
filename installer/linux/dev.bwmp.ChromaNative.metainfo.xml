@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.bwmp.ChromaNative</id>
+  <name>Chroma Native</name>
+  <summary>Record, trim and share clips and screenshots</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="dev.bwmp">
+    <name>bwmp</name>
+  </developer>
+  <description>
+    <p>Chroma keeps the last moments of your screen ready to save as a clip.</p>
+    <ul>
+      <li>Save a clip with a shortcut after something happened</li>
+      <li>Take screenshots and draw on them</li>
+      <li>Trim clips and change the level of each audio track</li>
+      <li>Upload clips and screenshots with a ShareX uploader</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">dev.bwmp.ChromaNative.desktop</launchable>
+  <url type="homepage">https://github.com/bwmp-dev/Chroma</url>
+  <url type="bugtracker">https://github.com/bwmp-dev/Chroma/issues</url>
+  <content_rating type="oars-1.1"/>
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+  <recommends>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </recommends>
+</component>
