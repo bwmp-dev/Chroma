@@ -31,6 +31,7 @@ mod voice;
 
 use audio::{Levels, Probe, Test, drop_double_discord};
 use games::{GameAction, GameEdit, GameForm, GameKey, Games, IconSource, QualityText};
+use saving::{ExtraEdit, ShortcutKey, ShortcutText};
 use setup::Setup;
 use sharing::{Request as SharingRequest, Sharing};
 use update::Updates;
@@ -123,7 +124,12 @@ pub enum Edit {
     Game(GameEdit),
     ReplayLength(String),
     Shortcut(usize, String),
+    /// Empty if there is none.
+    RecordShortcut(String),
+    ExtraShortcuts(Vec<ShortcutText>),
     Notify(bool),
+    Sound(bool),
+    KeepScreenshots(bool),
     ClipsFolder(PathBuf),
     SizeLimit(Option<String>),
     AgeLimit(Option<String>),
@@ -172,7 +178,14 @@ impl Edit {
             Self::Shortcut(index, text) => {
                 config.screenshot_hotkeys[index - 1] = text.trim().into();
             }
+            Self::RecordShortcut(text) => {
+                config.record_hotkey =
+                    Some(text.trim().to_string()).filter(|text| !text.is_empty());
+            }
+            Self::ExtraShortcuts(texts) => config.save_shortcuts = saving::parse(texts)?,
             Self::Notify(on) => config.notify_on_save = *on,
+            Self::Sound(on) => config.sound_on_save = *on,
+            Self::KeepScreenshots(on) => config.keep_screenshots = *on,
             Self::ClipsFolder(folder) => config.clips_dir.clone_from(folder),
             Self::SizeLimit(text) => config.cleanup_max_gb = limit(text, "Folder size limit")?,
             Self::AgeLimit(text) => config.cleanup_max_days = limit(text, "Age limit")?,
@@ -211,7 +224,11 @@ impl Edit {
             Self::Game(edit) => edit.put(&mut form.games),
             Self::ReplayLength(text) => form.replay_length = text,
             Self::Shortcut(index, text) => form.shortcuts[index] = text,
+            Self::RecordShortcut(text) => form.record_shortcut = text,
+            Self::ExtraShortcuts(texts) => form.extra_shortcuts = texts,
             Self::Notify(on) => form.notify = on,
+            Self::Sound(on) => form.sound = on,
+            Self::KeepScreenshots(on) => form.keep_screenshots = on,
             Self::ClipsFolder(folder) => form.clips_folder = folder,
             Self::SizeLimit(text) => form.size_limit = text,
             Self::AgeLimit(text) => form.age_limit = text,
@@ -255,7 +272,11 @@ impl Edit {
             Self::AutoDetect(_) | Self::Game(_) => Section::Games,
             Self::ReplayLength(_)
             | Self::Shortcut(..)
+            | Self::RecordShortcut(_)
+            | Self::ExtraShortcuts(_)
             | Self::Notify(_)
+            | Self::Sound(_)
+            | Self::KeepScreenshots(_)
             | Self::ClipsFolder(_)
             | Self::SizeLimit(_)
             | Self::AgeLimit(_) => Section::Saving,
@@ -281,6 +302,8 @@ impl Edit {
             Self::Game(_) => Field::Games,
             Self::ReplayLength(_) => Field::ReplayLength,
             Self::Shortcut(index, _) => Field::Shortcut(*index),
+            Self::RecordShortcut(_) => Field::RecordShortcut,
+            Self::ExtraShortcuts(_) => Field::ExtraShortcuts,
             Self::ClipsFolder(_) => Field::ClipsFolder,
             Self::SizeLimit(_) => Field::FolderSizeLimit,
             Self::AgeLimit(_) => Field::AgeLimit,
@@ -303,7 +326,11 @@ pub struct Form {
     games: GameForm,
     replay_length: String,
     shortcuts: [String; 4],
+    record_shortcut: String,
+    extra_shortcuts: Vec<ShortcutText>,
     notify: bool,
+    sound: bool,
+    keep_screenshots: bool,
     clips_folder: PathBuf,
     size_limit: Option<String>,
     age_limit: Option<String>,
@@ -335,7 +362,11 @@ impl From<&Config> for Form {
             games: config.into(),
             replay_length: config.replay_seconds.to_string(),
             shortcuts: [config.hotkey.clone(), region, controls, active],
+            record_shortcut: config.record_hotkey.clone().unwrap_or_default(),
+            extra_shortcuts: config.save_shortcuts.iter().map(Into::into).collect(),
             notify: config.notify_on_save,
+            sound: config.sound_on_save,
+            keep_screenshots: config.keep_screenshots,
             clips_folder: config.clips_dir.clone(),
             size_limit: config.cleanup_max_gb.map(|gb| gb.to_string()),
             age_limit: config.cleanup_max_days.map(|days| days.to_string()),
@@ -406,7 +437,7 @@ pub struct Settings {
     applying: bool,
     problem: Option<Problem>,
     /// The shortcut that takes the next key press.
-    recording: Option<usize>,
+    recording: Option<ShortcutKey>,
     /// Whether the dialog to choose the clips folder is open.
     browsing: bool,
     monitors: Vec<String>,
@@ -447,6 +478,8 @@ pub enum Event {
     /// Return to the list of sections.
     Close,
     OpenSetup,
+    /// Chroma has no settings yet.
+    FirstRun,
     SetupAutostart(bool),
     /// Return to the previous step, or cancel setup on its first one.
     SetupBack,
@@ -475,12 +508,13 @@ pub enum Event {
     Played(u32, bool),
     Edit(Edit),
     Phrase(PhraseEdit),
+    ExtraShortcut(ExtraEdit),
     Apply,
     Discard,
     /// The settings in effect after a save.
     Saved(Result<Box<Config>, String>),
     /// Take the next key press as this shortcut, or stop if it already does.
-    Record(usize),
+    Record(ShortcutKey),
     /// The pressed shortcut, or `None` if it can't be one.
     Recorded(Option<String>),
     StopRecording,
@@ -574,6 +608,7 @@ impl Settings {
                 self.section = None;
             }
             Event::OpenSetup => self.open_setup(),
+            Event::FirstRun => self.open_first_setup(),
             Event::SetupAutostart(on) => {
                 let current = self.autostart_on();
                 if let Some(setup) = &mut self.setup {
@@ -659,10 +694,13 @@ impl Settings {
             }
             Event::Tested(..) | Event::Played(..) => {}
             Event::Edit(edit) => {
-                let send = matches!(
-                    edit,
-                    Edit::Notify(_) | Edit::Voice(_) | Edit::VoiceDevice(_)
-                );
+                let send = match edit {
+                    Edit::Notify(_) | Edit::Sound(_) | Edit::Voice(_) | Edit::VoiceDevice(_) => {
+                        true
+                    }
+                    Edit::KeepScreenshots(_) => !self.starts_cleanup(&edit),
+                    _ => false,
+                };
                 return self.change(edit, send);
             }
             Event::Phrase(edit) => {
@@ -671,6 +709,12 @@ impl Settings {
                     edit.apply(&mut phrases);
                     return self.change(Edit::Phrases(phrases), false);
                 }
+            }
+            Event::ExtraShortcut(edit) => {
+                if matches!(edit, ExtraEdit::Remove(_)) {
+                    self.recording = None;
+                }
+                return self.change_extra(edit);
             }
             Event::Apply => {
                 self.problem = None;
@@ -686,19 +730,25 @@ impl Settings {
                 }
             }
             Event::Saved(result) => return self.saved(result),
-            Event::Record(index) => {
+            Event::Record(key) => {
                 self.problem = None;
-                self.recording = (self.recording != Some(index)).then_some(index);
+                self.recording = (self.recording != Some(key)).then_some(key);
             }
             Event::Recorded(text) => {
-                let Some(index) = self.recording.take() else {
+                let Some(key) = self.recording.take() else {
                     return Vec::new();
                 };
                 if let Some(text) = text {
-                    return self.change(Edit::Shortcut(index, text), true);
+                    return match key {
+                        ShortcutKey::Main(index) => self.change(Edit::Shortcut(index, text), true),
+                        ShortcutKey::Record => self.change(Edit::RecordShortcut(text), true),
+                        ShortcutKey::Extra(index) => {
+                            self.change_extra(ExtraEdit::Hotkey(index, text))
+                        }
+                    };
                 }
                 self.problem = Some(Problem {
-                    field: Some(Field::Shortcut(index)),
+                    field: Some(key.field()),
                     text: "That key can't be used in a shortcut.".into(),
                 });
             }
@@ -733,6 +783,15 @@ impl Settings {
             Event::DismissError(action) => _ = self.errors.remove(&action),
         }
         Vec::new()
+    }
+
+    fn change_extra(&mut self, edit: ExtraEdit) -> Vec<Work> {
+        let Some(form) = self.form() else {
+            return Vec::new();
+        };
+        let mut shortcuts = form.extra_shortcuts;
+        edit.apply(&mut shortcuts);
+        self.change(Edit::ExtraShortcuts(shortcuts), false)
     }
 
     fn leave(&mut self) {
@@ -1012,7 +1071,11 @@ impl Settings {
         let Some(saved) = &self.saved else {
             return false;
         };
+        let suggested = self.setup.as_ref().and_then(Setup::suggestion);
         self.pending().any(|edit| {
+            if suggested.as_ref() == Some(edit) {
+                return false;
+            }
             let mut config = saved.clone();
             edit.apply(&mut config).is_err() || config != *saved
         })
@@ -1057,6 +1120,14 @@ impl Settings {
             .map(|problem| problem.text.as_str())
     }
 
+    /// Whether a change makes limits apply that don't yet, which deletes files.
+    fn starts_cleanup(&self, edit: &Edit) -> bool {
+        self.saved.as_ref().is_some_and(|saved| {
+            let mut config = saved.clone();
+            edit.apply(&mut config).is_ok() && cleans_up(&config) && !cleans_up(saved)
+        })
+    }
+
     /// What applying the changes does beyond saving them.
     fn consequence(&self, running: bool) -> &'static str {
         let Some(saved) = &self.saved else {
@@ -1069,8 +1140,9 @@ impl Settings {
         let limit = |new: Option<u32>, old: Option<u32>| new.is_some() && new != old;
         if limit(config.cleanup_max_gb, saved.cleanup_max_gb)
             || limit(config.cleanup_max_days, saved.cleanup_max_days)
+            || cleans_up(&config) && !cleans_up(saved)
         {
-            "Clips beyond the new limit are permanently deleted."
+            "Clips and screenshots beyond the limits are permanently deleted."
         } else if running && saved.clears_replay(&config) {
             "Applying them restarts the recording and empties the current replay."
         } else {
@@ -1085,6 +1157,11 @@ impl Settings {
     fn autostart_locked(&self) -> bool {
         self.autostart.is_none() || self.saving_autostart.is_some()
     }
+}
+
+fn cleans_up(config: &Config) -> bool {
+    (!config.screenshots_only || config.keep_screenshots)
+        && (config.cleanup_max_gb.is_some() || config.cleanup_max_days.is_some())
 }
 
 /// Does work in the background and returns what came of it.
@@ -1423,9 +1500,19 @@ mod tests {
         settings.handle(saved(&settings));
         assert!(!settings.saved.as_ref().unwrap().notify_on_save);
 
-        settings.handle(Event::Record(1));
+        for on in [Edit::Sound(false), Edit::KeepScreenshots(true)] {
+            let work = settings.handle(Event::Edit(on.clone()));
+            assert_eq!(saves(work), [[on]]);
+            settings.handle(saved(&settings));
+        }
+
+        settings.handle(Event::Record(ShortcutKey::Main(1)));
         let work = settings.handle(Event::Recorded(Some("F8".into())));
         assert_eq!(saves(work), [[Edit::Shortcut(1, "F8".into())]]);
+        settings.handle(saved(&settings));
+        settings.handle(Event::Record(ShortcutKey::Record));
+        let work = settings.handle(Event::Recorded(Some("F7".into())));
+        assert_eq!(saves(work), [[Edit::RecordShortcut("F7".into())]]);
         settings.handle(saved(&settings));
 
         settings.handle(Event::Browse);
@@ -1468,6 +1555,51 @@ mod tests {
         assert!(saves(settings.handle(saved(&settings))).is_empty());
         assert_eq!(settings.saved.as_ref().unwrap().cleanup_max_days, Some(30));
         assert!(!settings.has_pending() && !settings.applying);
+    }
+
+    #[test]
+    fn keeping_screenshots_waits_if_it_starts_cleanup() {
+        let mut settings = showing(Section::Saving);
+        let saved = settings.saved.as_mut().unwrap();
+        saved.screenshots_only = true;
+        saved.cleanup_max_days = Some(30);
+        let keep = Edit::KeepScreenshots(true);
+        assert!(settings.handle(Event::Edit(keep.clone())).is_empty());
+        assert!(settings.has_pending());
+        assert!(settings.consequence(false).contains("deleted"));
+        assert_eq!(saves(settings.handle(Event::Apply)), [[keep]]);
+    }
+
+    #[test]
+    fn extra_shortcuts_wait_for_apply() {
+        let mut settings = showing(Section::Saving);
+        settings.handle(Event::ExtraShortcut(ExtraEdit::Add));
+        settings.handle(Event::ExtraShortcut(ExtraEdit::Add));
+        assert!(!settings.has_pending());
+        settings.handle(Event::Record(ShortcutKey::Extra(1)));
+        let work = settings.handle(Event::Recorded(Some("F6".into())));
+        assert!(work.is_empty() && settings.has_pending());
+        assert_eq!(settings.consequence(true), "");
+        let length = ExtraEdit::Seconds(1, "15".into());
+        settings.handle(Event::ExtraShortcut(length));
+        settings.handle(Event::Apply);
+        settings.handle(saved(&settings));
+        let shortcuts = &settings.saved.as_ref().unwrap().save_shortcuts;
+        assert_eq!(shortcuts.len(), 1);
+        assert_eq!(
+            (shortcuts[0].hotkey.as_str(), shortcuts[0].seconds),
+            ("F6", Some(15))
+        );
+
+        settings.handle(Event::Record(ShortcutKey::Extra(0)));
+        settings.handle(Event::Recorded(None));
+        assert!(settings.problem(Field::ExtraShortcuts).is_some());
+        settings.handle(Event::Record(ShortcutKey::Extra(0)));
+        settings.handle(Event::ExtraShortcut(ExtraEdit::Remove(0)));
+        assert!(!settings.is_recording() && settings.has_pending());
+        settings.handle(Event::Apply);
+        settings.handle(saved(&settings));
+        assert!(settings.saved.as_ref().unwrap().save_shortcuts.is_empty());
     }
 
     #[test]
@@ -1850,19 +1982,19 @@ mod tests {
     #[test]
     fn recording_a_shortcut_takes_one_key() {
         let mut settings = showing(Section::Saving);
-        settings.handle(Event::Record(1));
+        settings.handle(Event::Record(ShortcutKey::Main(1)));
         settings.handle(Event::StopRecording);
         assert!(!settings.is_recording());
         let late = settings.handle(Event::Recorded(Some("F8".into())));
         assert!(late.is_empty());
 
-        settings.handle(Event::Record(1));
+        settings.handle(Event::Record(ShortcutKey::Main(1)));
         settings.handle(Event::Recorded(None));
         assert!(!settings.is_recording());
         assert!(settings.problem(Field::Shortcut(1)).is_some());
-        settings.handle(Event::Record(1));
+        settings.handle(Event::Record(ShortcutKey::Main(1)));
         assert!(settings.problem.is_none());
-        settings.handle(Event::Record(1));
+        settings.handle(Event::Record(ShortcutKey::Main(1)));
         assert!(!settings.is_recording());
     }
 
@@ -1878,7 +2010,14 @@ mod tests {
             Edit::ReplayLength("90".into()),
             Edit::Shortcut(0, "F1".into()),
             Edit::Shortcut(3, "F2".into()),
+            Edit::RecordShortcut("F3".into()),
+            Edit::ExtraShortcuts(vec![ShortcutText {
+                hotkey: "F4".into(),
+                seconds: "20".into(),
+            }]),
             Edit::Notify(false),
+            Edit::Sound(false),
+            Edit::KeepScreenshots(true),
             Edit::ClipsFolder("elsewhere".into()),
             Edit::SizeLimit(texts("5")),
             Edit::AgeLimit(texts("6")),

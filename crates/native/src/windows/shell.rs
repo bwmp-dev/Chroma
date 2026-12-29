@@ -339,7 +339,7 @@ impl Component for Shell {
         // Navigating after the first view would leave the library selected in the pane too.
         if settings::is_first_run(&protocol::config_path()) {
             shell.navigate(Page::Settings, context);
-            shell.update_settings(settings::Event::OpenSetup, context);
+            shell.update_settings(settings::Event::FirstRun, context);
         }
         shell
     }

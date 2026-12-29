@@ -7,7 +7,7 @@ use windows_reactor::*;
 
 use super::super::shell::{Message, Shell, title};
 use super::rows::{beside, caption, card, error, row, switch, text};
-use super::{Edit, Event, Form, Problem, Settings, Work, saving, system};
+use super::{Draft, Edit, Event, Form, Problem, Settings, Work, saving, system};
 
 const POWER_GLYPH: &str = "\u{E7E8}";
 const SOUND_GLYPH: &str = "\u{E767}";
@@ -27,6 +27,14 @@ pub struct Setup {
     step: Step,
     /// Whether to start with Windows, if the user changed it.
     pub(super) autostart: Option<bool>,
+    first_run: bool,
+}
+
+impl Setup {
+    /// What the first run turns on by itself, so discarding it loses nothing of the user's.
+    pub(super) fn suggestion(&self) -> Option<Edit> {
+        self.first_run.then_some(Edit::KeepScreenshots(true))
+    }
 }
 
 pub fn is_first_run(config: &Path) -> bool {
@@ -39,6 +47,17 @@ impl Settings {
             self.problem = None;
             self.setup = Some(Setup::default());
         }
+    }
+
+    pub(super) fn open_first_setup(&mut self) {
+        let setup = Setup {
+            first_run: true,
+            ..Setup::default()
+        };
+        // The settings aren't read yet.
+        let suggestion = setup.suggestion().map(|edit| Draft { edit, send: false });
+        self.drafts.extend(suggestion);
+        self.setup = Some(setup);
     }
 
     pub fn setup_step(&self) -> Option<Step> {
@@ -291,7 +310,7 @@ pub fn bar(step: Step, settings: &Settings, running: bool, context: &ViewContext
 mod tests {
     use protocol::Config;
 
-    use super::super::Section;
+    use super::super::{Section, ShortcutKey};
     use super::*;
 
     fn opened(section: Option<Section>) -> Settings {
@@ -323,7 +342,7 @@ mod tests {
         settings.handle(Event::SetupAutostart(true));
         edit(&mut settings, Edit::Mic(true));
         advance(&mut settings);
-        settings.handle(Event::Record(1));
+        settings.handle(Event::Record(ShortcutKey::Main(1)));
         assert!(
             settings
                 .handle(Event::Recorded(Some("F8".into())))
@@ -344,6 +363,37 @@ mod tests {
         assert_eq!(settings.handle(Event::SetupBack), [Work::ShowLibrary]);
         assert_eq!(settings.setup_step(), None);
         assert!(!settings.has_pending() && settings.drafts.is_empty());
+    }
+
+    #[test]
+    fn the_first_run_suggests_keeping_screenshots() {
+        let first_run = || {
+            let mut settings = Settings::default();
+            settings.handle(Event::Open);
+            settings.handle(Event::FirstRun);
+            let config = Box::new(Config::default());
+            settings.handle(Event::ConfigLoaded(settings.config_reads, Ok(config)));
+            assert!(settings.form().unwrap().keep_screenshots);
+            assert!(!settings.has_pending());
+            settings
+        };
+        let mut settings = first_run();
+        advance(&mut settings);
+        advance(&mut settings);
+        let edits = vec![Edit::KeepScreenshots(true)];
+        assert_eq!(settings.handle(Event::SetupContinue), [Work::Save(edits)]);
+
+        let mut settings = first_run();
+        edit(&mut settings, Edit::KeepScreenshots(false));
+        assert!(!settings.form().unwrap().keep_screenshots);
+
+        let mut settings = first_run();
+        edit(&mut settings, Edit::Mic(true));
+        assert!(settings.has_pending());
+        settings.handle(Event::SetupBack);
+        assert!(settings.drafts.is_empty());
+
+        assert!(!opened(None).form().unwrap().keep_screenshots);
     }
 
     #[test]

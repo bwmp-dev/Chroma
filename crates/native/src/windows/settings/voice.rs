@@ -11,7 +11,7 @@ use super::{Edit, Event, Form, Settings};
 
 const DEVICE_GLYPH: &str = "\u{E95B}";
 const PHRASES_GLYPH: &str = "\u{E8BD}";
-const REMOVE_GLYPH: &str = "\u{E711}";
+pub const REMOVE_GLYPH: &str = "\u{E711}";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PhraseText {

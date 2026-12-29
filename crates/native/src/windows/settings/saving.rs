@@ -2,21 +2,27 @@ use std::rc::Rc;
 
 use library::config::Field;
 use library::platform;
-use protocol::SHORTCUT_LABELS;
+use protocol::{SAVE_SHORTCUT_LABEL, SHORTCUT_LABELS, SaveShortcut};
 use windows_reactor::*;
 
 use super::super::shell::{Message, Shell};
 use super::rows::{beside, caption, number, row, switch};
+use super::voice::REMOVE_GLYPH;
 use super::{Edit, Event, Form, Settings};
 
 const REPLAY_GLYPH: &str = "\u{E916}";
 const KEYBOARD_GLYPH: &str = "\u{E765}";
+const RECORD_GLYPH: &str = "\u{E7C8}";
 const NOTIFY_GLYPH: &str = "\u{EA8F}";
+const SOUND_GLYPH: &str = "\u{E767}";
+const SCREENSHOT_GLYPH: &str = "\u{E722}";
 const FOLDER_GLYPH: &str = "\u{E8B7}";
 const SIZE_GLYPH: &str = "\u{EDA2}";
 const AGE_GLYPH: &str = "\u{E787}";
 
 const SETUP_GLYPH: &str = "\u{E90F}";
+
+const RECORDING_HINT: &str = "Press a shortcut or Esc to cancel.";
 
 const SHORTCUT_WIDTH: f64 = 176.0;
 const RECORD_WIDTH: f64 = 104.0;
@@ -74,24 +80,93 @@ fn recorded(key: VirtualKey, modifiers: InputModifiers) -> Event {
     }
 }
 
-fn shortcut_row(
-    index: usize,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortcutKey {
+    /// Index into `SHORTCUT_LABELS`.
+    Main(usize),
+    Record,
+    Extra(usize),
+}
+
+impl ShortcutKey {
+    pub fn field(self) -> Field {
+        match self {
+            Self::Main(index) => Field::Shortcut(index),
+            Self::Record => Field::RecordShortcut,
+            Self::Extra(_) => Field::ExtraShortcuts,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ShortcutText {
+    pub hotkey: String,
+    pub seconds: String,
+}
+
+impl From<&SaveShortcut> for ShortcutText {
+    fn from(shortcut: &SaveShortcut) -> Self {
+        Self {
+            hotkey: shortcut.hotkey.clone(),
+            seconds: shortcut.seconds.map(|s| s.to_string()).unwrap_or_default(),
+        }
+    }
+}
+
+pub fn parse(texts: &[ShortcutText]) -> Result<Vec<SaveShortcut>, String> {
+    let texts = texts
+        .iter()
+        .map(|text| (text.hotkey.trim(), text.seconds.trim()));
+    let shortcuts = texts
+        .filter(|text| *text != ("", ""))
+        .map(|(hotkey, text)| {
+            let seconds = match text {
+                "" => None,
+                seconds => Some(seconds.parse().map_err(|_| {
+                    format!("{SAVE_SHORTCUT_LABEL} length must be a whole number of seconds.")
+                })?),
+            };
+            Ok(SaveShortcut {
+                hotkey: hotkey.into(),
+                seconds,
+            })
+        });
+    shortcuts.collect()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExtraEdit {
+    Add,
+    Remove(usize),
+    Hotkey(usize, String),
+    Seconds(usize, String),
+}
+
+impl ExtraEdit {
+    pub fn apply(self, shortcuts: &mut Vec<ShortcutText>) {
+        match self {
+            Self::Add => shortcuts.push(ShortcutText::default()),
+            Self::Remove(index) if index < shortcuts.len() => _ = shortcuts.remove(index),
+            Self::Hotkey(index, text) if index < shortcuts.len() => shortcuts[index].hotkey = text,
+            Self::Seconds(index, text) if index < shortcuts.len() => {
+                shortcuts[index].seconds = text;
+            }
+            // A removed row may still report its text.
+            Self::Remove(_) | Self::Hotkey(..) | Self::Seconds(..) => {}
+        }
+    }
+}
+
+fn record_button(
+    key: ShortcutKey,
+    label: &str,
     settings: &Settings,
-    form: &Form,
     context: &ViewContext<Shell>,
-) -> View {
-    let label = SHORTCUT_LABELS[index];
-    let recording = settings.recording == Some(index);
-    let hint = if recording {
-        "Press a shortcut or Esc to cancel."
-    } else if index == 0 {
-        "Type a shortcut or select Record."
-    } else {
-        ""
-    };
+) -> Border {
+    let recording = settings.recording == Some(key);
     let on_down = context.callback(Message::Settings);
     let on_up = on_down.clone();
-    let record = Border::new()
+    Border::new()
         .on_preview_key_down(RoutedCallback::new(move |event: KeyEventInfo| {
             // Tab still moves the focus, which stops recording.
             if !recording || event.key == VirtualKey::TAB {
@@ -118,23 +193,128 @@ fn shortcut_row(
                 .automation_name(format!("Record shortcut for {label}"))
                 .min_width(RECORD_WIDTH)
                 .content(if recording { "Press keys…" } else { "Record" })
-                .on_click(context.callback(move |()| Message::Settings(Event::Record(index)))),
-        );
-    let typed = TextBox::new()
-        .automation_name(label)
-        .width(SHORTCUT_WIDTH)
-        .vertical_alignment(VerticalAlignment::Center)
-        .text(&form.shortcuts[index])
-        .on_text_changed(context.callback(move |text: Rc<str>| {
-            Message::Settings(Event::Edit(Edit::Shortcut(index, text.to_string())))
-        }));
+                .on_click(context.callback(move |()| Message::Settings(Event::Record(key)))),
+        )
+}
+
+fn shortcut_row(
+    key: ShortcutKey,
+    icon: &str,
+    hint: &str,
+    text: &str,
+    edit: impl Fn(String) -> Edit + 'static,
+    settings: &Settings,
+    context: &ViewContext<Shell>,
+) -> View {
+    let label = key.field().label();
+    let hint = if settings.recording == Some(key) {
+        RECORDING_HINT
+    } else {
+        hint
+    };
+    let typed =
+        TextBox::new()
+            .automation_name(label)
+            .placeholder_text(if key == ShortcutKey::Record {
+                "Not set"
+            } else {
+                ""
+            })
+            .width(SHORTCUT_WIDTH)
+            .vertical_alignment(VerticalAlignment::Center)
+            .text(text)
+            .on_text_changed(context.callback(move |text: Rc<str>| {
+                Message::Settings(Event::Edit(edit(text.to_string())))
+            }));
+    let record = record_button(key, label, settings, context);
     row(
-        KEYBOARD_GLYPH,
+        icon,
         label,
         hint,
-        settings.problem(Field::Shortcut(index)),
+        settings.problem(key.field()),
         beside(vec![typed.into(), record.into()]),
     )
+}
+
+fn extra_row(
+    index: usize,
+    text: &ShortcutText,
+    settings: &Settings,
+    context: &ViewContext<Shell>,
+) -> View {
+    let edit = |edit| Message::Settings(Event::ExtraShortcut(edit));
+    let label = format!("{SAVE_SHORTCUT_LABEL} {}", index + 1);
+    Grid::new()
+        .columns([
+            GridLength::STAR,
+            GridLength::Auto,
+            GridLength::Auto,
+            GridLength::Auto,
+            GridLength::Auto,
+        ])
+        .column_spacing(8.0)
+        .children((
+            TextBox::new()
+                .automation_name(&label)
+                .placeholder_text("Alt+F9")
+                .text(&text.hotkey)
+                .on_text_changed(context.callback(move |text: Rc<str>| {
+                    edit(ExtraEdit::Hotkey(index, text.to_string()))
+                })),
+            record_button(ShortcutKey::Extra(index), &label, settings, context).grid_column(1),
+            TextBox::new()
+                .grid_column(2)
+                .width(96.0)
+                .automation_name(format!("Length of {label} in s"))
+                .placeholder_text("Full")
+                .text(&text.seconds)
+                .on_text_changed(context.callback(move |text: Rc<str>| {
+                    edit(ExtraEdit::Seconds(index, text.to_string()))
+                })),
+            TextBlock::new()
+                .grid_column(3)
+                .text("s")
+                .vertical_alignment(VerticalAlignment::Center),
+            Button::new()
+                .grid_column(4)
+                .style(ButtonStyle::Subtle)
+                .automation_name(format!("Remove {label}"))
+                .content(FontIcon::new().glyph(REMOVE_GLYPH).font_size(12.0))
+                .on_click(context.callback(move |()| edit(ExtraEdit::Remove(index))))
+                .tooltip("Remove shortcut"),
+        ))
+        .into()
+}
+
+fn extra_rows(settings: &Settings, form: &Form, context: &ViewContext<Shell>) -> Vec<View> {
+    let hint = if matches!(settings.recording, Some(ShortcutKey::Extra(_))) {
+        RECORDING_HINT
+    } else {
+        "Set a length in seconds, or leave it empty for the full replay."
+    };
+    let add = Button::new()
+        .content("Add shortcut")
+        .on_click(context.callback(|()| Message::Settings(Event::ExtraShortcut(ExtraEdit::Add))));
+    let mut rows = vec![row(
+        KEYBOARD_GLYPH,
+        Field::ExtraShortcuts.label(),
+        hint,
+        settings.problem(Field::ExtraShortcuts),
+        add,
+    )];
+    if !form.extra_shortcuts.is_empty() {
+        let shortcuts = form.extra_shortcuts.iter().enumerate();
+        let shortcuts = shortcuts.map(|(index, text)| extra_row(index, text, settings, context));
+        rows.push(
+            StackPanel::new()
+                .spacing(8.0)
+                // Lines the boxes up with the text of the row above.
+                .margin(Thickness::new(59.0, 8.0, 0.0, 8.0))
+                .children(shortcuts.collect::<Vec<_>>())
+                .into(),
+        );
+    }
+    rows
 }
 
 struct Limit {
@@ -193,12 +373,41 @@ pub fn shortcut_rows<'a>(
 ) -> impl Iterator<Item = View> + 'a {
     // The first one saves a clip, which can't be done without a replay.
     let shortcuts = usize::from(form.screenshots_only)..SHORTCUT_LABELS.len();
-    shortcuts.map(|index| shortcut_row(index, settings, form, context))
+    shortcuts.map(|index| {
+        let hint = if index == 0 {
+            "Type a shortcut or select Record."
+        } else {
+            ""
+        };
+        shortcut_row(
+            ShortcutKey::Main(index),
+            KEYBOARD_GLYPH,
+            hint,
+            &form.shortcuts[index],
+            move |text| Edit::Shortcut(index, text),
+            settings,
+            context,
+        )
+    })
 }
 
 pub fn rows(settings: &Settings, form: &Form, context: &ViewContext<Shell>) -> Vec<View> {
     let mut rows = vec![replay_row(settings, form, context)];
-    rows.extend(shortcut_rows(settings, form, context));
+    let mut shortcuts = shortcut_rows(settings, form, context);
+    if !form.screenshots_only {
+        rows.extend(shortcuts.next());
+        rows.extend(extra_rows(settings, form, context));
+        rows.push(shortcut_row(
+            ShortcutKey::Record,
+            RECORD_GLYPH,
+            "Starts and stops recording to a file. Instant replay keeps working.",
+            &form.record_shortcut,
+            Edit::RecordShortcut,
+            settings,
+            context,
+        ));
+    }
+    rows.extend(shortcuts);
     rows.extend(storage_rows(settings, form, context));
     rows.push(row(
         SETUP_GLYPH,
@@ -215,19 +424,39 @@ pub fn rows(settings: &Settings, form: &Form, context: &ViewContext<Shell>) -> V
 
 pub fn storage_rows(settings: &Settings, form: &Form, context: &ViewContext<Shell>) -> Vec<View> {
     let saved = settings.saved.as_ref();
-    let mut rows = vec![row(
-        NOTIFY_GLYPH,
-        "Notify when saved",
-        platform::NOTIFICATION_DESCRIPTION,
-        None,
-        switch(
-            "Notify when saved",
-            form.notify,
+    let toggle = |icon, name: &str, description: &str, on, edit: fn(bool) -> Edit| {
+        let change = context.callback(move |on| Message::Settings(Event::Edit(edit(on))));
+        row(
+            icon,
+            name,
+            description,
             None,
-            true,
-            context.callback(|on| Message::Settings(Event::Edit(Edit::Notify(on)))),
+            switch(name, on, None, true, change),
+        )
+    };
+    let mut rows = vec![
+        toggle(
+            NOTIFY_GLYPH,
+            "Notify when saved",
+            platform::NOTIFICATION_DESCRIPTION,
+            form.notify,
+            Edit::Notify,
         ),
-    )];
+        toggle(
+            SOUND_GLYPH,
+            "Play a sound when saved",
+            "Recorded desktop audio includes it, so it can be heard in a later clip.",
+            form.sound,
+            Edit::Sound,
+        ),
+        toggle(
+            SCREENSHOT_GLYPH,
+            "Keep screenshots",
+            "Also saves copied and uploaded screenshots to your clips folder.",
+            form.keep_screenshots,
+            Edit::KeepScreenshots,
+        ),
+    ];
     let mut folder_buttons = vec![
         Button::new()
             .content("Browse")
@@ -318,5 +547,34 @@ mod tests {
             assert!(protocol::canonical_hotkey(&text).is_ok(), "{text}");
         }
         assert_eq!(shortcut_text(VirtualKey::ENTER, InputModifiers::NONE), None);
+    }
+
+    #[test]
+    fn empty_extra_shortcuts_are_left_out_and_lengths_are_optional() {
+        let text = |hotkey: &str, seconds: &str| ShortcutText {
+            hotkey: hotkey.into(),
+            seconds: seconds.into(),
+        };
+        let parsed = parse(&[text(" F7 ", " 20 "), text(" ", ""), text("F8", "")]);
+        let expected = [("F7", Some(20)), ("F8", None)].map(|(hotkey, seconds)| SaveShortcut {
+            hotkey: hotkey.into(),
+            seconds,
+        });
+        assert_eq!(parsed.unwrap(), expected);
+        // Without a shortcut, a length is a mistake to point out.
+        assert_eq!(parse(&[text("", "20")]).unwrap().len(), 1);
+        let error = parse(&[text("F7", "long")]).unwrap_err();
+        assert_eq!(
+            library::config::field_for_error(&error),
+            Some(Field::ExtraShortcuts)
+        );
+    }
+
+    #[test]
+    fn a_removed_extra_shortcut_reports_nothing() {
+        let mut shortcuts = vec![ShortcutText::default()];
+        ExtraEdit::Remove(0).apply(&mut shortcuts);
+        ExtraEdit::Hotkey(0, "F7".into()).apply(&mut shortcuts);
+        assert!(shortcuts.is_empty());
     }
 }
