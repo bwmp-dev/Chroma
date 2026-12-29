@@ -8,6 +8,7 @@ use gtk::glib::{self, clone};
 use library::batch::Removal;
 
 use crate::shared::leaving::Loss;
+use crate::shared::uploads::FORGET_TEXT;
 
 const CANCEL: &str = "cancel";
 const RENAME: &str = "rename";
@@ -222,6 +223,15 @@ pub fn delete(title: &str, delete: impl Fn() + 'static) -> adw::AlertDialog {
 pub fn remove_upload(name: &str, remove: impl Fn() + 'static) -> adw::AlertDialog {
     let dialog = confirm_delete("", remove);
     dialog.set_heading(Some(&format!("Move \"{name}\" to Trash?")));
+    dialog
+}
+
+/// Asks before an upload is removed from the list.
+pub fn forget_upload(name: &str, forget: impl Fn() + 'static) -> adw::AlertDialog {
+    let dialog = confirm_delete("", forget);
+    dialog.set_heading(Some(&format!("Remove \"{name}\" From This List?")));
+    dialog.set_body(FORGET_TEXT);
+    dialog.set_response_label(DELETE, "Remove");
     dialog
 }
 

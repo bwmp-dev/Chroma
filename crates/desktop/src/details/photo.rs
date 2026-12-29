@@ -176,7 +176,10 @@ impl ClipDetails {
                             ))
                         }
                         Output::Upload => {
-                            let url = chroma_overlay::upload::send(&image)?;
+                            let url = chroma_overlay::upload::send(
+                                &image,
+                                &clips::display_title(&source),
+                            )?;
                             Ok((None, Some(ClipboardItem::new_string(url)), "Link copied"))
                         }
                         Output::Save | Output::SaveAs => {

@@ -7,6 +7,7 @@ use windows_reactor::*;
 use super::library as grid;
 use super::settings::Removal as UploadRemoval;
 use super::shell::{Message, Shell};
+use crate::shared::uploads::FORGET_TEXT;
 
 /// The padding of WinUI's dialogs.
 const PADDING: f64 = 24.0;
@@ -25,6 +26,8 @@ pub enum Dialog {
     DeleteSelected(Removal),
     /// Asks before moving an upload to Trash. `Shell` acts on the answer.
     RemoveUpload(UploadRemoval),
+    /// Asks before forgetting the upload with this ID and name. `Shell` acts on the answer.
+    ForgetUpload(String, String),
     /// Asks before leaving a page. `Shell` acts on the answer.
     Leave(Loss),
 }
@@ -75,6 +78,14 @@ impl Dialogs {
     pub fn removal(&self) -> Option<&UploadRemoval> {
         match &self.shown {
             Some(Dialog::RemoveUpload(removal)) if self.open => Some(removal),
+            _ => None,
+        }
+    }
+
+    /// The ID of the upload that the user is asked about.
+    pub fn forgotten(&self) -> Option<&String> {
+        match &self.shown {
+            Some(Dialog::ForgetUpload(id, _)) if self.open => Some(id),
             _ => None,
         }
     }
@@ -151,6 +162,16 @@ impl Dialogs {
             Some(Dialog::RemoveUpload(removal)) => dialog
                 .title(format!("Move \"{}\" to Trash?", removal.name))
                 .primary_button_text("Move to Trash")
+                .close_button_text("Cancel")
+                .default_button(ContentDialogButton::Close),
+            Some(Dialog::ForgetUpload(_, name)) => dialog
+                .title(format!("Remove \"{name}\" from this list?"))
+                .content(
+                    TextBlock::new()
+                        .text(FORGET_TEXT)
+                        .text_wrapping(TextWrapping::Wrap),
+                )
+                .primary_button_text("Remove")
                 .close_button_text("Cancel")
                 .default_button(ContentDialogButton::Close),
             Some(Dialog::Leave(loss)) => {

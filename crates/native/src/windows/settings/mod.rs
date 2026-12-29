@@ -9,7 +9,7 @@ use super::shell::{CAPTION_SIZE, Message, SECONDARY_OPACITY, Shell, title};
 mod audio;
 mod capture;
 mod games;
-mod rows;
+pub mod rows;
 mod saving;
 mod setup;
 mod sharing;

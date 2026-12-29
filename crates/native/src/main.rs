@@ -22,6 +22,7 @@ mod windows {
     mod source;
     mod surface;
     mod timeline;
+    mod uploads;
 }
 
 #[cfg(windows)]

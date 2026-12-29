@@ -177,7 +177,7 @@ impl App {
         std::thread::Builder::new()
             .name("screenshot-upload".into())
             .spawn(move || {
-                let result = crate::upload::send(&image);
+                let result = crate::upload::send(&image, "Screenshot");
                 let _ = proxy.send_event(Event::Uploaded(result, image));
             })
             .context("Could not start screenshot upload.")?;

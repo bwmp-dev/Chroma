@@ -133,11 +133,20 @@ pub fn decode_photo(path: &Path) -> Result<RgbaImage> {
     Ok(reader.decode()?.into_rgba8())
 }
 
-pub fn png(frame: &Frame) -> Result<Vec<u8>> {
+/// The first frame of a video, at most `width` pixels wide.
+pub fn first_frame(path: &Path, width: u32) -> Result<RgbaImage> {
+    rgba(&media::frame::frame_at(path, 0.0, width)?)
+}
+
+fn rgba(frame: &Frame) -> Result<RgbaImage> {
     let mut rgba = frame.bgra.clone();
     swap_red_blue(&mut rgba);
-    let image = RgbaImage::from_raw(frame.width, frame.height, rgba)
-        .context("the frame's size doesn't match its pixels")?;
+    RgbaImage::from_raw(frame.width, frame.height, rgba)
+        .context("the frame's size doesn't match its pixels")
+}
+
+pub fn png(frame: &Frame) -> Result<Vec<u8>> {
+    let image = rgba(frame)?;
     let mut data = Cursor::new(Vec::new());
     image.write_to(&mut data, ImageFormat::Png)?;
     Ok(data.into_inner())

@@ -77,6 +77,17 @@ impl Clip {
     }
 }
 
+/// `Clip::display_title` for the clip at `path`.
+pub fn display_title(path: &Path) -> String {
+    let clip = Clip {
+        path: path.to_owned(),
+        name: path.file_name().unwrap_or_default().display().to_string(),
+        modified: SystemTime::UNIX_EPOCH,
+        size: 0,
+    };
+    clip.display_title()
+}
+
 /// Parses a time typed as `m:ss.s`, `h:mm:ss` or plain seconds.
 pub fn parse_time(text: &str) -> Option<f64> {
     let mut total = 0.0;

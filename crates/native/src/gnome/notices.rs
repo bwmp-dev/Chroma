@@ -18,6 +18,7 @@ pub enum Key {
     SaveCopy,
     SaveAs,
     Share,
+    Uploads,
     /// The levels or tracks of the open clip.
     Audio,
     Clip(ClipAction),

@@ -2,6 +2,11 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+/// Opens a web page in the browser.
+pub fn open_link(link: &str) -> io::Result<()> {
+    open_with_default_app(Path::new(link))
+}
+
 pub fn open_with_default_app(path: &Path) -> io::Result<()> {
     let mut command = Command::new("xdg-open");
     if protocol::appimage_path().is_some() {

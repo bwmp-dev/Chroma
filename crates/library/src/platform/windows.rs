@@ -19,13 +19,13 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::UI::Shell::{
     DROPFILES, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
-    FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW, SHFileOperationW,
+    FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW, SHFileOperationW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, MB_ICONERROR,
-    MB_OK, MessageBoxW, SM_CXICON, SM_CXSMICON, SendMessageW, WM_SETICON,
+    MB_OK, MessageBoxW, SM_CXICON, SM_CXSMICON, SW_SHOWNORMAL, SendMessageW, WM_SETICON,
 };
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::{HSTRING, PCWSTR, w};
 
 const RECORDER_EXE: &str = "chroma-service.exe";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -65,6 +65,18 @@ pub fn set_window_icon(window: *mut c_void) -> io::Result<()> {
 pub fn show_error(title: &str, text: &str) {
     let (title, text) = (HSTRING::from(title), HSTRING::from(text));
     unsafe { MessageBoxW(None, &text, &title, MB_OK | MB_ICONERROR) };
+}
+
+/// Opens a web page in the browser. Explorer opens a folder instead for some links with a query.
+pub fn open_link(link: &str) -> io::Result<()> {
+    let link = HSTRING::from(link);
+    let opened = unsafe { ShellExecuteW(None, w!("open"), &link, None, None, SW_SHOWNORMAL) };
+    // It returns a number above 32 rather than a handle.
+    if opened.0 as usize > 32 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// Explorer resolves the file's default association, so no ShellExecute binding is needed.

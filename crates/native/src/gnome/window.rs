@@ -26,10 +26,12 @@ use super::notices::{Errors, Key};
 use super::recorder::{CommandButtons, Commands, Recorder, capture_label};
 use super::settings::SettingsPage;
 use super::source::{self, ASK, OTHER, PICK, Source, SourceMenu};
+use super::uploads::UploadsPage;
 use super::{APP_ID, APP_NAME, REPOSITORY};
 use crate::shared::details::{Delivery, Details, Event as ClipEvent};
 use crate::shared::mixer::Mix;
 use crate::shared::settings::{Event as SettingsEvent, Settings};
+use crate::shared::uploads::{self, Event as UploadsEvent, Uploads};
 
 mod details;
 mod settings;
@@ -47,16 +49,18 @@ pub enum Page {
     Clips,
     Screenshots,
     Favorites,
+    Uploads,
     Settings,
 }
 
 impl Page {
     /// In the order of the sidebar.
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Library,
         Self::Clips,
         Self::Screenshots,
         Self::Favorites,
+        Self::Uploads,
         Self::Settings,
     ];
 
@@ -66,6 +70,7 @@ impl Page {
             Self::Clips => "Clips",
             Self::Screenshots => "Screenshots",
             Self::Favorites => "Favorites",
+            Self::Uploads => "Uploads",
             Self::Settings => "Settings",
         }
     }
@@ -76,18 +81,19 @@ impl Page {
             Self::Clips => "video-x-generic-symbolic",
             Self::Screenshots => "image-x-generic-symbolic",
             Self::Favorites => "starred-symbolic",
+            Self::Uploads => "send-to-symbolic",
             Self::Settings => "emblem-system-symbolic",
         }
     }
 
-    /// The clips it shows. `None` for the settings.
+    /// The clips it shows. `None` for the uploads and settings.
     fn filter(self) -> Option<Filter> {
         Some(match self {
             Self::Library => Filter::All,
             Self::Clips => Filter::Clips,
             Self::Screenshots => Filter::Screenshots,
             Self::Favorites => Filter::Favorites,
-            Self::Settings => return None,
+            Self::Uploads | Self::Settings => return None,
         })
     }
 }
@@ -95,14 +101,14 @@ impl Page {
 #[derive(Default)]
 struct Navigation {
     page: Page,
-    /// The last page other than the settings.
+    /// The last page that shows clips.
     library: Page,
 }
 
 impl Navigation {
     /// Returns whether the page changed.
     fn open(&mut self, page: Page) -> bool {
-        if page != Page::Settings {
+        if page.filter().is_some() {
             self.library = page;
         }
         std::mem::replace(&mut self.page, page) != page
@@ -125,6 +131,7 @@ struct State {
     /// Covers the library while a clip is open.
     details: Details,
     recorder: Recorder,
+    uploads: Uploads,
     settings: Settings,
     errors: Errors,
     source: Source,
@@ -146,7 +153,7 @@ impl State {
     }
 
     fn commands(&self) -> Commands {
-        if self.navigation.page == Page::Settings || self.details.path().is_some() {
+        if self.navigation.page.filter().is_none() || self.details.path().is_some() {
             return Commands::default();
         }
         self.recorder.commands()
@@ -259,6 +266,7 @@ pub struct Window {
     leaving: RefCell<Option<Leaving>>,
     back: gtk::Button,
     choosing_folder: Cell<bool>,
+    uploads: UploadsPage,
     settings: SettingsPage,
     header_commands: CommandButtons,
     /// Takes the place of `header_commands` in a narrow window.
@@ -337,9 +345,11 @@ impl Window {
         bottom_bar.append(&bottom_commands.source.button);
         bottom_bar.append(&bottom_commands.screenshot);
 
+        let uploads = UploadsPage::new();
         let settings = SettingsPage::new();
         let pages = gtk::Stack::new();
         pages.add_child(library.widget());
+        pages.add_child(uploads.widget());
         pages.add_child(settings.widget());
         pages.add_child(details.widget());
         let toasts = adw::ToastOverlay::new();
@@ -407,6 +417,7 @@ impl Window {
             leaving: RefCell::default(),
             back,
             choosing_folder: Cell::new(false),
+            uploads,
             settings,
             header_commands,
             bottom_commands,
@@ -427,6 +438,7 @@ impl Window {
         this.place_game_filter();
         this.show_page();
         this.show_library(&[Change::Shown]);
+        this.connect_uploads();
         this.connect_settings();
         this.query_status();
         this.library_event(Event::Tick);
@@ -729,7 +741,50 @@ impl Window {
             SettingsEvent::Close
         });
         self.show_page();
+        self.uploads_event(if page == Page::Uploads {
+            UploadsEvent::Open
+        } else {
+            UploadsEvent::Close
+        });
         self.filter_library();
+    }
+
+    fn connect_uploads(self: &Rc<Self>) {
+        self.uploads.connect(clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |event| this.uploads_event(event)
+        ));
+    }
+
+    fn uploads_event(self: &Rc<Self>, event: UploadsEvent) {
+        // Nothing to show has changed by then.
+        let is_tick = matches!(event, UploadsEvent::Tick);
+        let mut state = self.state.borrow_mut();
+        let work = state.uploads.handle(event);
+        if !is_tick {
+            self.uploads.show(&state.uploads);
+        }
+        drop(state);
+        for work in work {
+            match work {
+                uploads::Work::AskToRemove(id, name) => {
+                    let forget = clone!(
+                        #[weak(rename_to = this)]
+                        self,
+                        move || this.uploads_event(UploadsEvent::Remove(id.clone()))
+                    );
+                    self.show_dialog(&dialogs::forget_upload(&name, forget));
+                }
+                uploads::Work::Report(result) => {
+                    self.finish(Key::Uploads, None, result.map(|()| None));
+                }
+                work => self.in_background(
+                    || uploads::run(work).expect("all other work has a result"),
+                    |this, event| this.uploads_event(event),
+                ),
+            }
+        }
     }
 
     fn search(self: &Rc<Self>) {
@@ -867,7 +922,7 @@ impl Window {
             Batch::favorite(&session.selected_clips(), session.favorites()),
             Batch::Favorite(false)
         );
-        let on_library = state.navigation.page != Page::Settings && state.details.path().is_none();
+        let on_library = state.navigation.page.filter().is_some() && state.details.path().is_none();
         drop(state);
         let ready = count > 0 && batch.is_none() && !self.choosing_folder.get();
         for name in [FAVORITE_SELECTION, MOVE_SELECTION, DELETE_SELECTION] {
@@ -948,10 +1003,10 @@ impl Window {
 
     /// Gives the focus to the open clip, or else to the selected card.
     fn focus_page(&self) {
-        let on_settings = self.state.borrow().navigation.page == Page::Settings;
+        let on_library = self.state.borrow().navigation.page.filter().is_some();
         if self.has_details() {
             self.focus_details();
-        } else if !on_settings {
+        } else if on_library {
             self.library.focus_selected();
         }
     }
@@ -1080,7 +1135,7 @@ impl Window {
         let session = &state.session;
         // A single game is still a choice while its clips are the only ones shown.
         let choice = session.games().len() > 1 || session.game().is_some();
-        let on_library = state.navigation.page != Page::Settings && state.details.path().is_none();
+        let on_library = state.navigation.page.filter().is_some() && state.details.path().is_none();
         let shown = on_library && session.has_games() && choice;
         drop(state);
         self.library.games().widget().set_visible(shown);
@@ -1110,6 +1165,7 @@ impl Window {
         self.in_background(query_recorder, move |this, (status, windows)| {
             this.state.borrow_mut().source.set_windows(windows);
             this.apply_status(starts, status);
+            this.uploads_event(UploadsEvent::Tick);
             glib::timeout_add_local_once(
                 STATUS_INTERVAL,
                 clone!(
@@ -1214,6 +1270,7 @@ impl Window {
         self.details.commands().set_visible(details);
         self.pages.set_visible_child(match page {
             _ if details => self.details.widget().upcast_ref(),
+            Page::Uploads => self.uploads.widget().upcast_ref(),
             Page::Settings => self.settings.widget().upcast_ref(),
             _ => self.library.widget().upcast_ref::<gtk::Widget>(),
         });
@@ -1268,7 +1325,7 @@ impl Window {
         self.title.set_title(title);
         // The search entry is out of sight in a narrow window.
         let query = self.search_entry.text();
-        let searched = page != Page::Settings && self.split.is_collapsed() && !query.is_empty();
+        let searched = page.filter().is_some() && self.split.is_collapsed() && !query.is_empty();
         self.title.set_subtitle(&if searched {
             format!("Results for “{query}”")
         } else {
@@ -1492,6 +1549,8 @@ mod tests {
         assert_eq!(navigation.page, Page::Settings);
         assert!(navigation.open(navigation.toggled_settings()));
         assert_eq!(navigation.page, Page::Favorites);
+        assert!(navigation.open(Page::Uploads));
+        assert_eq!(navigation.library, Page::Favorites);
     }
 
     #[test]

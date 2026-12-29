@@ -7,6 +7,7 @@ use anyhow::{Result, ensure};
 use chroma_overlay::upload::Account;
 use library::clips;
 use library::editing::encode_for_sharing;
+use library::thumbnail::{self, first_frame};
 
 use super::clipboard;
 use super::mixer::Mix;
@@ -94,8 +95,8 @@ pub fn copy_link(kind: &str, link: &str) -> String {
 trait Host {
     /// The largest file it takes, in bytes.
     fn available(&self) -> Result<u64>;
-    /// Returns the link to the file.
-    fn send(&self, file: &Path) -> Result<String>;
+    /// Returns the link to the file, which is remembered under `name`.
+    fn send(&self, file: &Path, name: &str) -> Result<String>;
 }
 
 impl Host for Account {
@@ -103,8 +104,8 @@ impl Host for Account {
         self.available()
     }
 
-    fn send(&self, file: &Path) -> Result<String> {
-        self.send_clip(file)
+    fn send(&self, file: &Path, name: &str) -> Result<String> {
+        self.send_clip(file, name, first_frame(file, thumbnail::WIDTH).ok())
     }
 }
 
@@ -183,7 +184,7 @@ impl Share {
         )?;
         self.stop.check()?;
         progress(Progress::Uploading);
-        let link = host.send(&file)?;
+        let link = host.send(&file, &clips::display_title(&self.path))?;
         self.stop.check()?;
         Ok(link)
     }
@@ -218,7 +219,7 @@ mod tests {
             Ok(self.available)
         }
 
-        fn send(&self, file: &Path) -> Result<String> {
+        fn send(&self, file: &Path, _: &str) -> Result<String> {
             self.sent.borrow_mut().push(fs::metadata(file)?.len());
             Ok("https://files.example/f/a".into())
         }

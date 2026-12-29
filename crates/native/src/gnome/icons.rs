@@ -77,8 +77,19 @@ impl StrokeIcon {
     }
 }
 
+const EXTERNAL_LINK: &str =
+    "M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6";
+
+pub fn external_link() -> gtk::Image {
+    image(EXTERNAL_LINK)
+}
+
 pub fn tool(tool: Tool) -> gtk::Image {
-    let icon = StrokeIcon::new(path(tool));
+    image(path(tool))
+}
+
+fn image(path: &str) -> gtk::Image {
+    let icon = StrokeIcon::new(path);
     let image = gtk::Image::from_paintable(Some(&icon));
     image.set_pixel_size(16);
     image

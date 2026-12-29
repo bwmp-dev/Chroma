@@ -61,7 +61,9 @@ fn share_clip(source: &Path, start: f64, end: f64, audio: Option<u32>) -> anyhow
     let temp = tempfile::tempdir()?;
     let path = temp.path().join("clip.mp4");
     encode_for_sharing(source, &path, start, end, audio, available, |_| Ok(()))?;
-    account.send_clip(&path).map(Exported::Link)
+    let picture = library::thumbnail::first_frame(&path, library::thumbnail::WIDTH).ok();
+    let name = clips::display_title(source);
+    account.send_clip(&path, &name, picture).map(Exported::Link)
 }
 
 enum Handle {

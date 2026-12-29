@@ -26,12 +26,15 @@ use super::library::{self as grid, Library};
 use super::mixer::{self, Mix};
 use super::settings::{self, Buttons, Section, Settings, Step, UpdateEvent};
 use super::source::{self, Source};
+use super::uploads as uploads_view;
 use crate::shared::share::Share;
+use crate::shared::uploads::{self, Uploads};
 
 const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 
 const APP_NAME: &str = "Chroma Native";
 const TITLE_BAR_HEIGHT: f64 = 48.0;
+const WINDOW_WIDTH: f64 = 1200.0;
 const PANE_WIDTH: f64 = 300.0;
 /// Below this window width the navigation pane hides behind a button, as in Windows Settings.
 const PANE_MIN_WINDOW: f64 = 808.0;
@@ -52,6 +55,7 @@ pub const SECONDARY_OPACITY: f64 = 0.75;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Page {
     Library(Filter),
+    Uploads,
     Settings,
 }
 
@@ -62,6 +66,7 @@ impl Page {
             "clips" => Self::Library(Filter::Clips),
             "screenshots" => Self::Library(Filter::Screenshots),
             "favorites" => Self::Library(Filter::Favorites),
+            "uploads" => Self::Uploads,
             "settings" => Self::Settings,
             _ => return None,
         })
@@ -73,6 +78,7 @@ impl Page {
             Self::Library(Filter::Screenshots) => "Screenshots",
             Self::Library(Filter::Favorites) => "Favorites",
             Self::Library(_) => "Library",
+            Self::Uploads => "Uploads",
             Self::Settings => "Settings",
         }
     }
@@ -92,6 +98,7 @@ pub enum Action {
     /// Changing the audio of the open clip.
     Audio,
     Share,
+    Uploads,
     Clip(ClipAction),
 }
 
@@ -210,8 +217,11 @@ pub struct Shell {
     owner: Option<Owner>,
     /// Whether to ask before the window closes.
     ask: Rc<Cell<bool>>,
+    uploads: Uploads,
     settings: Settings,
     settings_buttons: Buttons,
+    /// The width of the window.
+    width: f64,
     narrow: bool,
     /// Whether the user opened the pane while it is hidden at narrow widths.
     pane_open: bool,
@@ -262,6 +272,7 @@ pub enum Message {
     Finished(u32, Output, PathBuf, Result<Option<Done>, String>),
     /// The user closed the window while something would be lost.
     CloseRequested,
+    Uploads(uploads::Event),
     Settings(settings::Event),
     /// Move the keyboard focus into the settings page that was opened.
     FocusSettings,
@@ -325,8 +336,10 @@ impl Component for Shell {
             leaving: None,
             owner: None,
             ask: Rc::default(),
+            uploads: Uploads::default(),
             settings: Settings::default(),
             settings_buttons: Buttons::default(),
+            width: WINDOW_WIDTH,
             narrow: false,
             pane_open: false,
             status_timer: None,
@@ -403,9 +416,13 @@ impl Component for Shell {
             Message::Search(text) => {
                 self.search = text;
                 self.close_details(context);
+                if self.page == Page::Uploads {
+                    self.show_last_library(context);
+                }
                 self.show_library(context);
             }
             Message::Resized(size) => {
+                self.width = size.width;
                 if size.width < PANE_MIN_WINDOW {
                     self.narrow = true;
                     self.widen_timer = None;
@@ -426,6 +443,7 @@ impl Component for Shell {
             }
             Message::Status(starts, state, windows) => {
                 self.source.set_windows(windows);
+                self.update_uploads(uploads::Event::Tick, context);
                 if self.recorder.apply(starts, state) {
                     self.update_library(grid::Event::Session(session::Event::Refresh), context);
                 }
@@ -525,7 +543,16 @@ impl Component for Shell {
                     }
                     _ => None,
                 };
+                let forgotten = match &event {
+                    grid::Event::Dialog(dialogs::Event::Closed(ContentDialogResult::Primary)) => {
+                        self.library.dialogs().forgotten().cloned()
+                    }
+                    _ => None,
+                };
                 self.update_library(event, context);
+                if let Some(id) = forgotten {
+                    self.update_uploads(uploads::Event::Remove(id), context);
+                }
                 if let Some(removal) = removal {
                     let event = settings::SharingEvent::Remove(removal);
                     self.update_settings(settings::Event::Sharing(event), context);
@@ -579,6 +606,7 @@ impl Component for Shell {
                 self.finished(opened, output, clip, result, context);
             }
             Message::CloseRequested => _ = context.close_window(),
+            Message::Uploads(event) => self.update_uploads(event, context),
             Message::Settings(event) => self.update_settings(event, context),
             Message::FocusSettings => {
                 if self.page == Page::Settings {
@@ -594,7 +622,7 @@ impl Component for Shell {
         context.window_visuals(
             WindowVisuals::new()
                 .backdrop(SystemBackdrop::Mica)
-                .client_size(1200.0, 760.0)
+                .client_size(WINDOW_WIDTH, 760.0)
                 .constraints(WindowConstraints {
                     min_width: Some(760.0),
                     min_height: Some(460.0),
@@ -661,6 +689,7 @@ impl Component for Shell {
                 self.navigation_item("clips", Symbol::Video),
                 self.navigation_item("screenshots", Symbol::Pictures),
                 self.navigation_item("favorites", Symbol::OutlineStar),
+                self.navigation_item("uploads", Symbol::Upload),
             ))
             .footer_menu_items((self.navigation_item("settings", Symbol::Setting),))
             .on_selected_tag_changed(context.callback(|key: Option<Rc<str>>| {
@@ -702,17 +731,25 @@ impl Shell {
         if self.page != page {
             let event = match page {
                 Page::Settings => settings::Event::Open,
-                Page::Library(_) => settings::Event::Close,
+                Page::Library(_) | Page::Uploads => settings::Event::Close,
             };
             self.update_settings(event, context);
+            self.update_uploads(
+                if page == Page::Uploads {
+                    uploads::Event::Open
+                } else {
+                    uploads::Event::Close
+                },
+                context,
+            );
         }
         self.page = page;
         self.show_library(context);
     }
 
     fn focus_search(&mut self, context: &ComponentContext<Self>) {
-        if self.page == Page::Settings {
-            self.navigate(Page::Library(self.library.filter().clone()), context);
+        if !matches!(self.page, Page::Library(_)) {
+            self.show_last_library(context);
         }
         self.pane_open = self.narrow;
         self.searches += 1;
@@ -720,11 +757,35 @@ impl Shell {
 
     fn toggle_settings(&mut self, context: &ComponentContext<Self>) {
         if self.page == Page::Settings {
-            self.navigate(Page::Library(self.library.filter().clone()), context);
+            self.show_last_library(context);
             let work = self.library.focus_selected();
             self.run(work, context);
         } else {
             self.navigate(Page::Settings, context);
+        }
+    }
+
+    fn show_last_library(&mut self, context: &ComponentContext<Self>) {
+        self.navigate(Page::Library(self.library.filter().clone()), context);
+    }
+
+    fn update_uploads(&mut self, event: uploads::Event, context: &ComponentContext<Self>) {
+        for work in self.uploads.handle(event) {
+            match work {
+                uploads::Work::AskToRemove(id, name) => {
+                    let dialogs = self.library.dialogs_mut();
+                    dialogs.show(Dialog::ForgetUpload(id, name));
+                }
+                uploads::Work::Report(result) => {
+                    self.notices
+                        .finish(Action::Uploads, None, result.map(|()| None));
+                }
+                work => {
+                    context.spawn_background(move |_| {
+                        Message::Uploads(uploads::run(work).expect("all other work has a result"))
+                    });
+                }
+            }
         }
     }
 
@@ -1126,7 +1187,7 @@ impl Shell {
         };
         let selection = match self.page {
             Page::Library(_) => self.library.selection_bar(context.callback(card_message)),
-            Page::Settings => None,
+            Page::Uploads | Page::Settings => None,
         };
         let mut header = vec![if let Some((text, commands)) = selection {
             let text = title(&text)
@@ -1139,7 +1200,7 @@ impl Shell {
                 .spacing(8.0)
                 .children(self.commands(context));
             let heading = match self.page {
-                Page::Library(_) => title(self.page.title())
+                Page::Library(_) | Page::Uploads => title(self.page.title())
                     .text_trimming(TextTrimming::CharacterEllipsis)
                     .into(),
                 Page::Settings => {
@@ -1166,6 +1227,22 @@ impl Shell {
                         )]),
                 ))
                 .into(),
+            Page::Uploads => {
+                let pane = if self.narrow { 0.0 } else { PANE_WIDTH };
+                let width = self.width - pane - 2.0 * PAGE_MARGIN;
+                let act = context.callback(Message::Uploads);
+                page.children((
+                    header,
+                    Grid::new()
+                        .grid_row(1)
+                        .margin(Thickness::new(0.0, 8.0, 0.0, 0.0))
+                        .keyed_children([keyed(
+                            self.page.title(),
+                            uploads_view::page(&self.uploads, width, &act),
+                        )]),
+                ))
+                .into()
+            }
             Page::Settings => {
                 let running = !matches!(self.recorder.state, RecorderState::NotRunning);
                 let run = context.callback(Message::Key);
@@ -1216,7 +1293,7 @@ impl Shell {
     }
 
     fn commands(&self, context: &ViewContext<Self>) -> Vec<View> {
-        if self.page == Page::Settings {
+        if !matches!(self.page, Page::Library(_)) {
             return Vec::new();
         }
         let mut commands = Vec::new();
@@ -1394,6 +1471,7 @@ mod tests {
             ("clips", Page::Library(Filter::Clips)),
             ("screenshots", Page::Library(Filter::Screenshots)),
             ("favorites", Page::Library(Filter::Favorites)),
+            ("uploads", Page::Uploads),
             ("settings", Page::Settings),
         ] {
             assert_eq!(Page::from_key(key), Some(page), "{key}");

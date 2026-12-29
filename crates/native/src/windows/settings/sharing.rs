@@ -5,8 +5,9 @@ use library::clips::format_size;
 use windows_reactor::*;
 
 use super::super::shell::{Message, Shell};
-use super::rows::{beside, caption, card, row, row_content};
+use super::rows::{beside, caption, card, glyph, row, row_content_with};
 use super::{Event, Settings};
+use crate::shared::image::Thumbnail;
 use crate::shared::settings::sharing::*;
 
 const SHARE_GLYPH: &str = "\u{E72D}";
@@ -15,6 +16,7 @@ const KEY_GLYPH: &str = "\u{E8D7}";
 const HISTORY_GLYPH: &str = "\u{E81C}";
 const FILE_GLYPH: &str = "\u{E8A5}";
 const TRASH_GLYPH: &str = "\u{E74D}";
+const PICTURE_WIDTH: f64 = 80.0;
 const KEY_WIDTH: f64 = 200.0;
 
 pub fn rows(settings: &Settings, context: &ViewContext<Shell>) -> Vec<View> {
@@ -141,7 +143,8 @@ fn history_rows(sharing: &Sharing, act: &Callback<SharingEvent>) -> Vec<View> {
     }
     let uploads = history.uploads.iter().map(|upload| {
         let copied = sharing.copied.as_ref() == Some(&upload.id);
-        keyed(upload.id.as_str(), upload_row(upload, copied, act))
+        let picture = sharing.pictures.get(&upload.id);
+        keyed(upload.id.as_str(), upload_row(upload, picture, copied, act))
     });
     rows.push(
         StackPanel::new()
@@ -169,7 +172,12 @@ fn history_rows(sharing: &Sharing, act: &Callback<SharingEvent>) -> Vec<View> {
     rows
 }
 
-fn upload_row(upload: &Upload, copied: bool, act: &Callback<SharingEvent>) -> Border {
+fn upload_row(
+    upload: &Upload,
+    picture: Option<&Thumbnail>,
+    copied: bool,
+    act: &Callback<SharingEvent>,
+) -> Border {
     let name = &upload.original_name;
     let label = match upload.link() {
         Some(_) if copied => "Copied",
@@ -187,8 +195,19 @@ fn upload_row(upload: &Upload, copied: bool, act: &Callback<SharingEvent>) -> Bo
         upload.created_at.get(..10).unwrap_or_default(),
         format_size(upload.size)
     );
-    card().content(row_content(
-        FILE_GLYPH,
+    let icon: View = match picture {
+        Some(picture) => Image::new()
+            .source_data(picture.clone())
+            .width(PICTURE_WIDTH)
+            .height(PICTURE_WIDTH * 9.0 / 16.0)
+            .stretch(Stretch::Uniform)
+            .horizontal_alignment(HorizontalAlignment::Left)
+            .into(),
+        None => glyph(FILE_GLYPH).width(PICTURE_WIDTH).into(),
+    };
+    card().content(row_content_with(
+        icon,
+        PICTURE_WIDTH + 16.0,
         name,
         &details,
         None,

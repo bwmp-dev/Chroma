@@ -6,6 +6,7 @@ use windows_reactor::*;
 use super::super::shell::{CAPTION_SIZE, Message, SECONDARY_OPACITY, Shell};
 use super::{Edit, Event};
 
+const ICON_COLUMN: f64 = 42.0;
 const NUMBER_WIDTH: f64 = 96.0;
 
 pub fn text(text: impl AsRef<str>) -> TextBlock {
@@ -49,8 +50,35 @@ pub fn card() -> Border {
         .min_height(68.0)
 }
 
+pub fn glyph(glyph: &str) -> FontIcon {
+    FontIcon::new()
+        .glyph(glyph)
+        .font_size(20.0)
+        .horizontal_alignment(HorizontalAlignment::Left)
+        .vertical_alignment(VerticalAlignment::Center)
+}
+
 pub fn row_content(
     icon: &str,
+    title: &str,
+    description: &str,
+    problem: Option<&str>,
+    control: impl Into<View>,
+) -> Grid {
+    row_content_with(
+        glyph(icon),
+        ICON_COLUMN,
+        title,
+        description,
+        problem,
+        control,
+    )
+}
+
+/// `row_content` with anything as its icon, in a column of that width.
+pub fn row_content_with(
+    icon: impl Into<View>,
+    icon_column: f64,
     title: &str,
     description: &str,
     problem: Option<&str>,
@@ -62,14 +90,14 @@ pub fn row_content(
     }
     lines.extend(problem.map(|problem| error(problem).into()));
     Grid::new()
-        .columns([GridLength::Pixel(42.0), GridLength::STAR, GridLength::Auto])
+        .columns([
+            GridLength::Pixel(icon_column),
+            GridLength::STAR,
+            GridLength::Auto,
+        ])
         .vertical_alignment(VerticalAlignment::Center)
         .children((
-            FontIcon::new()
-                .glyph(icon)
-                .font_size(20.0)
-                .horizontal_alignment(HorizontalAlignment::Left)
-                .vertical_alignment(VerticalAlignment::Center),
+            icon.into(),
             StackPanel::new()
                 .grid_column(1)
                 .vertical_alignment(VerticalAlignment::Center)

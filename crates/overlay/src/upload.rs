@@ -9,8 +9,11 @@ mod credentials;
 #[cfg(target_os = "linux")]
 #[path = "upload/keyring.rs"]
 mod credentials;
+mod sent;
 mod sharex;
 mod twink;
+pub use sent::{Sent, SentLog};
+use std::hash::{BuildHasher, RandomState};
 #[cfg(not(windows))]
 use std::path::PathBuf;
 use std::{env, fs, time::Duration};
@@ -132,6 +135,19 @@ fn client() -> Agent {
         .timeout_global(Some(Duration::from_secs(45)))
         .build()
         .new_agent()
+}
+
+fn is_link(link: &str) -> bool {
+    let rest = link
+        .strip_prefix("https://")
+        .or_else(|| link.strip_prefix("http://"));
+    rest.is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'))
+        && !link.contains(|c: char| c.is_whitespace() || c.is_control())
+}
+
+/// A number that can't be guessed. The standard library seeds its hashers from the system.
+fn random() -> u64 {
+    RandomState::new().hash_one(())
 }
 
 fn check_status(status: u16, name: &str) -> Result<()> {
@@ -396,21 +412,48 @@ impl Account {
         }
     }
 
-    pub fn send_clip(&self, path: &Path) -> Result<String> {
-        self.send(Media::Clip(path))
+    /// Uploads a clip and remembers it under `name` with a picture of it.
+    pub fn send_clip(&self, path: &Path, name: &str, picture: Option<RgbaImage>) -> Result<String> {
+        self.send(Media::Clip(path), name, picture, &SentLog::open())
     }
 
-    fn send(&self, media: Media<'_>) -> Result<String> {
-        match &self.provider {
+    fn send(
+        &self,
+        media: Media<'_>,
+        name: &str,
+        picture: Option<RgbaImage>,
+        log: &SentLog,
+    ) -> Result<String> {
+        let link = match &self.provider {
             Provider::Twink(twink) => twink.send(media),
             Provider::ShareX(uploader) => uploader.send(media),
+        }?;
+        let sent = Sent {
+            id: String::new(),
+            name: name.into(),
+            service: self.connection().name,
+            link: link.clone(),
+            clip: matches!(media, Media::Clip(_)),
+            time: 0,
+        };
+        // The file is online, so the user needs the link in any case.
+        if let Err(e) = log.add(sent, picture) {
+            eprintln!("Couldn't remember the upload: {e:#}");
         }
+        Ok(link)
     }
 }
 
-pub fn send(image: &RgbaImage) -> Result<String> {
+/// Uploads a screenshot and remembers it under `name`.
+pub fn send(image: &RgbaImage, name: &str) -> Result<String> {
     let account = Account::current()?;
-    account.send(Media::Png(&encoded_png(image)?))
+    let png = encoded_png(image)?;
+    account.send(
+        Media::Png(&png),
+        name,
+        Some(image.clone()),
+        &SentLog::open(),
+    )
 }
 
 #[cfg(test)]

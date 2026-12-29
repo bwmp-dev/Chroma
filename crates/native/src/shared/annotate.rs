@@ -258,7 +258,10 @@ pub fn run(
             image::copy(picture.image()?)?;
             Done::Copied
         }
-        Output::Upload => Done::Uploaded(chroma_overlay::upload::send(&picture.image()?)?),
+        Output::Upload => {
+            let name = clips::display_title(clip);
+            Done::Uploaded(chroma_overlay::upload::send(&picture.image()?, &name)?)
+        }
     }))
 }
 

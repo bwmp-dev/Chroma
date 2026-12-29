@@ -14,6 +14,7 @@ mod settings;
 mod shelf;
 mod source;
 mod timeline;
+mod uploads;
 mod widgets;
 mod window;
 

@@ -16,8 +16,8 @@ use super::hover::Hover;
 use super::keys::Command;
 use super::shell::{Message, PAGE_MARGIN, SECONDARY_OPACITY, Shell};
 
-const CARD_MIN_WIDTH: f64 = 200.0;
-const GAP: f64 = 16.0;
+pub const CARD_MIN_WIDTH: f64 = 200.0;
+pub const GAP: f64 = 16.0;
 const SECTION_SIZE: f64 = 14.0;
 /// About how much a day's heading takes, for finding rows that aren't loaded.
 const HEADING_HEIGHT: f64 = 39.0;
@@ -117,11 +117,11 @@ pub enum Work {
 }
 
 /// Why no cards are shown.
-struct Explanation {
+pub struct Explanation {
     /// `None` while loading.
-    glyph: Option<&'static str>,
-    title: &'static str,
-    detail: String,
+    pub glyph: Option<&'static str>,
+    pub title: &'static str,
+    pub detail: String,
 }
 
 /// What the library pages show. `Shell` owns it, so it survives changing pages.
@@ -1049,7 +1049,7 @@ impl Library {
 }
 
 impl Explanation {
-    fn view(self) -> View {
+    pub fn view(self) -> View {
         let mut parts: Vec<View> = vec![
             match self.glyph {
                 Some(glyph) => FontIcon::new()

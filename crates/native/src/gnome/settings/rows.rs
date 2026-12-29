@@ -12,6 +12,7 @@ use crate::shared::settings::saving::ShortcutKey;
 
 const MARGIN: i32 = 12;
 const CHOICE_CHARS: i32 = 24;
+const UPLOAD_SIZE: i32 = 64;
 const METER_WIDTH: i32 = 200;
 
 /// Passes on what the user does, but not the signals of a control that shows new state.
@@ -226,6 +227,8 @@ pub enum Picture {
     None,
     Icon(&'static str),
     Texture(gdk::Texture),
+    /// A picture of an upload, which is larger than an icon, or an icon in its place.
+    Upload(Option<gdk::Texture>),
 }
 
 pub struct Row {
@@ -793,6 +796,16 @@ impl ShownRow {
                 Picture::Texture(texture) => {
                     self.image.set_paintable(Some(texture));
                     self.image.set_pixel_size(24);
+                }
+                Picture::Upload(texture) => {
+                    self.image.set_width_request(UPLOAD_SIZE);
+                    if texture.is_some() {
+                        self.image.set_paintable(texture.as_ref());
+                        self.image.set_pixel_size(UPLOAD_SIZE);
+                    } else {
+                        self.image.set_icon_name(Some("text-x-generic-symbolic"));
+                        self.image.set_pixel_size(16);
+                    }
                 }
             }
         }

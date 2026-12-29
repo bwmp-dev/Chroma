@@ -1,9 +1,11 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 
-use chroma_overlay::upload::{Account, Connection, History, Upload};
+use chroma_overlay::upload::{Account, Connection, History, SentLog, Upload};
 use library::clips::format_size;
 
+use super::super::image::{Thumbnail, thumbnail};
 use super::super::{Choose, clipboard};
 use super::{Action, Settings, Work};
 
@@ -22,8 +24,12 @@ impl fmt::Debug for ApiKey {
 pub struct Removal {
     id: String,
     pub name: String,
+    link: Option<String>,
     page: u32,
 }
+
+/// The pictures of the uploads that Chroma made, by the upload's ID.
+pub type Pictures = HashMap<String, Thumbnail>;
 
 #[derive(Debug)]
 pub enum SharingEvent {
@@ -55,7 +61,7 @@ pub enum Request {
 pub enum Outcome {
     Connection(Option<Connection>),
     Forgotten,
-    History(History),
+    History(History, Pictures),
     /// The upload was removed, but the history couldn't be read again.
     Removed(String),
     Cancelled,
@@ -73,6 +79,7 @@ pub struct Sharing {
     pub connection: Option<Option<Connection>>,
     pub key: ApiKey,
     pub history: Option<History>,
+    pub pictures: Pictures,
     /// The upload whose link was copied last.
     pub copied: Option<String>,
     /// The request being made. Another one has to wait for it.
@@ -88,6 +95,7 @@ impl Sharing {
     pub fn leave(&mut self) {
         self.key = ApiKey::default();
         self.history = None;
+        self.pictures = Pictures::new();
         self.copied = None;
     }
 
@@ -139,9 +147,16 @@ impl Settings {
             // The account must not change between the question and the answer.
             SharingEvent::AskToRemove(_) if sharing.doing.is_some() => return None,
             SharingEvent::AskToRemove(id) => {
-                let name = sharing.upload(&id)?.original_name.clone();
+                let upload = sharing.upload(&id)?;
+                let name = upload.original_name.clone();
+                let link = upload.link().map(String::from);
                 let page = sharing.history.as_ref()?.page;
-                return Some(Work::AskToRemove(Removal { id, name, page }));
+                return Some(Work::AskToRemove(Removal {
+                    id,
+                    name,
+                    link,
+                    page,
+                }));
             }
             SharingEvent::Done(result) => {
                 sharing.doing = None;
@@ -156,8 +171,11 @@ impl Settings {
                         sharing.history = None;
                         Ok(())
                     }
-                    Outcome::History(history) => {
-                        sharing.history = shown.then_some(history);
+                    Outcome::History(history, pictures) => {
+                        if shown {
+                            sharing.history = Some(history);
+                            sharing.pictures = pictures;
+                        }
                         Ok(())
                     }
                     Outcome::Removed(e) => {
@@ -210,12 +228,17 @@ pub fn run(
             "Couldn't load the upload history",
             Account::current()
                 .and_then(|account| account.history(page))
-                .map(Outcome::History),
+                .map(with_pictures),
         ),
         Request::Remove(removal) => (
             "Couldn't move the upload to Trash",
             Account::current().and_then(|account| {
                 account.trash(&removal.id)?;
+                if let Some(link) = &removal.link
+                    && let Err(e) = SentLog::open().remove_link(link)
+                {
+                    eprintln!("Couldn't forget the upload: {e}");
+                }
                 Ok(reload(&account, removal.page))
             }),
         ),
@@ -225,6 +248,22 @@ pub fn run(
 
 fn connected(connection: Connection) -> Outcome {
     Outcome::Connection(Some(connection))
+}
+
+fn with_pictures(history: History) -> Outcome {
+    let log = SentLog::open();
+    let sent = log.read().unwrap_or_else(|e| {
+        eprintln!("Couldn't read the pictures of uploads: {e}");
+        Vec::new()
+    });
+    let picture = |upload: &Upload| {
+        let link = upload.link()?;
+        let sent = sent.iter().find(|sent| sent.link == link)?;
+        let picture = thumbnail(log.picture(&sent.id)?)?;
+        Some((upload.id.clone(), picture))
+    };
+    let pictures = history.uploads.iter().filter_map(picture).collect();
+    Outcome::History(history, pictures)
 }
 
 fn reload(account: &Account, page: u32) -> Outcome {
@@ -237,7 +276,7 @@ fn reload(account: &Account, page: u32) -> Outcome {
         }
     });
     match history {
-        Ok(history) => Outcome::History(history),
+        Ok(history) => with_pictures(history),
         Err(e) => Outcome::Removed(format!(
             "Moved to Trash, but couldn't reload the history: {e:#}"
         )),
@@ -342,23 +381,33 @@ mod tests {
     fn trash_acts_on_the_confirmed_upload() {
         let mut settings = connected_page();
         act(&mut settings, SharingEvent::Load(1));
-        done(&mut settings, Outcome::History(history(1, &["a", "b"])));
+        done(
+            &mut settings,
+            Outcome::History(history(1, &["a", "b"]), Pictures::new()),
+        );
         let mut work = act(&mut settings, SharingEvent::AskToRemove("b".into()));
         let Some(Work::AskToRemove(removal)) = work.pop() else {
             panic!("the user is asked");
         };
-        done(&mut settings, Outcome::History(history(2, &["c", "d"])));
+        done(
+            &mut settings,
+            Outcome::History(history(2, &["c", "d"]), Pictures::new()),
+        );
         let confirmed = SharingEvent::Remove(removal);
         let work = act(&mut settings, confirmed);
         let expected = Removal {
             id: "b".into(),
             name: "b.mp4".into(),
+            link: Some("https://files.example/f/b".into()),
             page: 1,
         };
         assert_eq!(work, [Work::Sharing(Request::Remove(expected))]);
 
         // The removal must not reach an account that is being connected.
-        done(&mut settings, Outcome::History(history(1, &["a"])));
+        done(
+            &mut settings,
+            Outcome::History(history(1, &["a"]), Pictures::new()),
+        );
         act(&mut settings, SharingEvent::Import);
         assert!(act(&mut settings, SharingEvent::AskToRemove("a".into())).is_empty());
     }
@@ -379,7 +428,10 @@ mod tests {
             assert!(act(&mut settings, event).is_empty());
         }
         assert_eq!(settings.sharing.key.0, KEY);
-        done(&mut settings, Outcome::History(history(1, &[])));
+        done(
+            &mut settings,
+            Outcome::History(history(1, &[]), Pictures::new()),
+        );
         assert_eq!(act(&mut settings, SharingEvent::Connect).len(), 1);
     }
 
@@ -400,7 +452,10 @@ mod tests {
         let mut settings = connected_page();
         act(&mut settings, SharingEvent::Load(1));
         settings.handle(Event::Close);
-        done(&mut settings, Outcome::History(history(1, &["a"])));
+        done(
+            &mut settings,
+            Outcome::History(history(1, &["a"]), Pictures::new()),
+        );
         assert!(settings.sharing.history.is_none());
     }
 
@@ -419,7 +474,10 @@ mod tests {
     fn only_shown_links_are_copied() {
         let mut settings = connected_page();
         act(&mut settings, SharingEvent::Load(1));
-        done(&mut settings, Outcome::History(history(1, &["a"])));
+        done(
+            &mut settings,
+            Outcome::History(history(1, &["a"]), Pictures::new()),
+        );
         assert!(act(&mut settings, SharingEvent::Copy("b".into())).is_empty());
         let link = "https://files.example/f/a".into();
         assert_eq!(

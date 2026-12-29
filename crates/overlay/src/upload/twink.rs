@@ -262,6 +262,43 @@ mod tests {
     }
 
     #[test]
+    fn only_a_finished_upload_is_remembered() {
+        let folder = tempfile::tempdir().unwrap();
+        let log = SentLog(folder.path().join("uploads"));
+        let picture = || Some(RgbaImage::new(8, 8));
+        let link = "https://files.example/f/abc";
+        for (status, reply) in [(413, json!({})), (200, json!({"url":link}))] {
+            let (twink, request) = local_host(status, reply);
+            let account = Account {
+                provider: Provider::Twink(twink),
+                saved: true,
+            };
+            let sent = account.send(Media::Png(b"png"), "Shot", picture(), &log);
+            request.join().unwrap();
+            assert_eq!(sent.is_ok(), status == 200);
+        }
+        let uploads = log.read().unwrap();
+        let [sent] = &uploads[..] else {
+            panic!("one upload finished");
+        };
+        assert_eq!((&*sent.name, &*sent.link, sent.clip), ("Shot", link, false));
+        assert_eq!(sent.service, NAME);
+        assert!(log.picture(&sent.id).is_some());
+
+        // A folder that can't be written to doesn't hide the link.
+        fs::write(folder.path().join("file"), "").unwrap();
+        let log = SentLog(folder.path().join("file"));
+        let (twink, request) = local_host(200, json!({"url":link}));
+        let account = Account {
+            provider: Provider::Twink(twink),
+            saved: true,
+        };
+        let sent = account.send(Media::Png(b"png"), "Shot", picture(), &log);
+        request.join().unwrap();
+        assert_eq!(sent.unwrap(), link);
+    }
+
+    #[test]
     fn rejected_keys_redirects_and_invalid_replies_never_echo_the_response() {
         for status in [200, 302, 401, 413, 429] {
             let (account, request) = local_host(status, json!({"message":"sensitive"}));

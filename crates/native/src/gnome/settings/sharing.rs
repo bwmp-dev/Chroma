@@ -1,7 +1,7 @@
 use chroma_overlay::upload::{Connection, Upload};
 use library::clips::format_size;
 
-use super::rows::{self, Group, Row, button, field, group, icon_button, row, spinner};
+use super::rows::{self, Group, Picture, Row, button, field, group, icon_button, row, spinner};
 use crate::shared::settings::sharing::*;
 use crate::shared::settings::{Event, Settings};
 
@@ -106,7 +106,10 @@ fn history_rows(sharing: &Sharing) -> Vec<Row> {
         return rows;
     }
     let uploads = history.uploads.iter();
-    rows.extend(uploads.map(|upload| upload_row(upload, sharing.copied.as_ref())));
+    rows.extend(uploads.map(|upload| {
+        let picture = sharing.pictures.get(&upload.id).cloned();
+        upload_row(upload, sharing.copied.as_ref()).picture(Picture::Upload(picture))
+    }));
     let pages = history.filtered_total.div_ceil(history.page_size.max(1));
     if pages > 1 {
         let page = history.page;

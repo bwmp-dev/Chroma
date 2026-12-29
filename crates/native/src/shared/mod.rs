@@ -19,6 +19,7 @@ pub mod settings;
 pub mod share;
 pub mod source;
 pub mod timeline;
+pub mod uploads;
 
 /// A file or folder to ask the user for.
 pub enum Choose<'a> {

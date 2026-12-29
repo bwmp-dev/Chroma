@@ -2,7 +2,6 @@ use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use regex::Regex;
 use std::collections::BTreeMap;
-use std::hash::{BuildHasher, RandomState};
 use ureq::http::HeaderMap;
 
 /// The parts of a ShareX custom uploader that sending a file needs.
@@ -302,14 +301,6 @@ fn with_known_names(profile: &Value) -> Value {
     Value::Object(known.collect())
 }
 
-fn is_link(link: &str) -> bool {
-    let rest = link
-        .strip_prefix("https://")
-        .or_else(|| link.strip_prefix("http://"));
-    rest.is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'))
-        && !link.contains(|c: char| c.is_whitespace() || c.is_control())
-}
-
 fn version(text: &str) -> [u32; 3] {
     let mut parts = text.split('.').map(|part| part.parse().unwrap_or(0));
     [(); 3].map(|()| parts.next().unwrap_or(0))
@@ -335,11 +326,6 @@ fn modern(text: &str) -> String {
         }
     }
     out
-}
-
-/// A number that can't be guessed. The standard library seeds its hashers from the system.
-fn random() -> u64 {
-    RandomState::new().hash_one(())
 }
 
 enum Piece {
