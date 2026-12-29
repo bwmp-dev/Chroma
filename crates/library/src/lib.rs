@@ -1,6 +1,8 @@
 pub mod browse;
 pub mod clips;
+pub mod config;
 pub mod editing;
+pub mod game_list;
 #[cfg_attr(windows, path = "platform/windows.rs")]
 #[cfg_attr(target_os = "linux", path = "platform/linux.rs")]
 pub mod platform;

@@ -700,7 +700,11 @@ pub fn appimage_path() -> Option<PathBuf> {
 
 /// Missing config yields defaults; a malformed one is reported so the user's file is never silently replaced.
 pub fn load_config() -> io::Result<Config> {
-    match fs::read_to_string(config_path()) {
+    load_config_from(&config_path())
+}
+
+pub fn load_config_from(path: &Path) -> io::Result<Config> {
+    match fs::read_to_string(path) {
         Ok(text) => {
             serde_json::from_str(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
         }
@@ -710,7 +714,10 @@ pub fn load_config() -> io::Result<Config> {
 }
 
 pub fn save_config(config: &Config) -> io::Result<()> {
-    let path = config_path();
+    save_config_to(&config_path(), config)
+}
+
+pub fn save_config_to(path: &Path, config: &Config) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
@@ -806,6 +813,22 @@ pub struct AudioDevice {
 }
 
 impl Config {
+    /// Whether changing to `new` restarts recording, which empties the replay.
+    pub fn clears_replay(&self, new: &Config) -> bool {
+        Config {
+            hotkey: self.hotkey.clone(),
+            screenshot_hotkeys: self.screenshot_hotkeys.clone(),
+            clips_dir: self.clips_dir.clone(),
+            voice_clip: self.voice_clip,
+            voice_phrases: self.voice_phrases.clone(),
+            voice_device: self.voice_device.clone(),
+            notify_on_save: self.notify_on_save,
+            cleanup_max_gb: self.cleanup_max_gb,
+            cleanup_max_days: self.cleanup_max_days,
+            ..new.clone()
+        } != *self
+    }
+
     /// The microphone voice phrases are heard on: its own choice, else the recording microphone.
     pub fn voice_device(&self) -> Option<&str> {
         self.voice_device.as_deref().or(self.mic_device.as_deref())
@@ -1129,6 +1152,34 @@ mod tests {
                 .get("binary")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn only_recording_options_clear_the_replay() {
+        let clears = |change: fn(&mut Config)| {
+            let config = Config::default();
+            let mut new = config.clone();
+            change(&mut new);
+            assert_ne!(config, new);
+            config.clears_replay(&new)
+        };
+        for change in [
+            (|c| c.hotkey = "F9".into()) as fn(&mut Config),
+            |c| c.clips_dir = "elsewhere".into(),
+            |c| c.voice_clip = true,
+            |c| c.notify_on_save = false,
+            |c| c.cleanup_max_gb = Some(50),
+        ] {
+            assert!(!clears(change));
+        }
+        for change in [
+            (|c| c.system_volume = 0.5) as fn(&mut Config),
+            |c| c.fps = 30,
+            |c| c.replay_seconds = 90,
+            |c| c.monitor = 1,
+        ] {
+            assert!(clears(change));
+        }
     }
 
     #[test]

@@ -2,24 +2,6 @@ use super::*;
 use gpui_component::slider::Slider;
 use protocol::{AudioLevel, AudioState};
 
-#[derive(Clone)]
-pub(super) struct AudioChoice(AudioTarget);
-
-impl SelectItem for AudioChoice {
-    type Value = AudioTarget;
-    fn value(&self) -> &AudioTarget {
-        &self.0
-    }
-    fn title(&self) -> SharedString {
-        match &self.0 {
-            AudioTarget::Desktop => "All desktop audio".into(),
-            AudioTarget::Game => "Captured game or window".into(),
-            AudioTarget::Include(app) => format!("Only {app}").into(),
-            AudioTarget::Exclude(app) => format!("All except {app}").into(),
-        }
-    }
-}
-
 #[cfg(windows)]
 pub(super) enum AudioTest {
     Idle,
@@ -29,34 +11,11 @@ pub(super) enum AudioTest {
     Failed(SharedString),
 }
 
-fn choices(windows: &[protocol::OpenWindow], saved: &AudioTarget) -> Vec<AudioChoice> {
-    let mut apps: Vec<_> = windows
-        .iter()
-        .map(|w| w.target.executable.clone())
-        .collect();
-    if let AudioTarget::Include(app) | AudioTarget::Exclude(app) = saved {
-        apps.insert(0, app.clone());
-    }
-    apps.sort_by_key(|s| s.to_ascii_lowercase());
-    apps.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-    let mut items = vec![
-        AudioChoice(AudioTarget::Desktop),
-        AudioChoice(AudioTarget::Game),
-    ];
-    for app in &apps {
-        items.push(AudioChoice(AudioTarget::Include(app.clone())));
-    }
-    for app in apps {
-        items.push(AudioChoice(AudioTarget::Exclude(app)));
-    }
-    items
-}
-
 impl SettingsPanel {
     pub(super) fn rebuild_audio_choices(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let items = choices(&self.windows, &self.audio_target);
+        let items = config::audio_choices(&self.windows, &self.audio_target);
         self.audio_select.update(cx, |select, cx| {
-            select.set_items(SearchableVec::new(items), window, cx);
+            select.set_items(listed(items), window, cx);
             select.set_selected_value(&self.audio_target, window, cx);
         });
     }

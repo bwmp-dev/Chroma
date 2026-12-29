@@ -1036,6 +1036,7 @@ name = "chroma-library"
 version = "0.1.4"
 dependencies = [
  "anyhow",
+ "chroma-games",
  "chroma-media",
  "chroma-protocol",
  "chrono",

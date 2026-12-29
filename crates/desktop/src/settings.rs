@@ -42,7 +42,6 @@ mod setup;
 mod sharing;
 #[cfg(windows)]
 mod updates;
-use audio::AudioChoice;
 #[cfg(windows)]
 use audio::AudioTest;
 use gpui_component::slider::{SliderEvent, SliderState};
@@ -50,122 +49,30 @@ use protocol::{AudioLevels, AudioTarget};
 use setup::Step;
 mod game_icon;
 mod library;
+use ::library::config::{self, Choice, Field, field_for_error};
+use ::library::game_list;
 use library::{GameRow, Library};
-#[derive(Clone)]
-struct CaptureChoice {
-    value: usize,
-    title: SharedString,
-}
 
-impl SelectItem for CaptureChoice {
-    type Value = usize;
+/// Lets a dropdown list the shared choices.
+#[derive(Clone)]
+struct Listed<T>(Choice<T>);
+
+impl<T: Clone + PartialEq + 'static> SelectItem for Listed<T> {
+    type Value = T;
 
     fn title(&self) -> SharedString {
-        self.title.clone()
+        self.0.title.clone().into()
     }
 
-    fn value(&self) -> &usize {
-        &self.value
-    }
-}
-
-/// A recording device choice; `value` is the endpoint ID, or `None` for the fallback option.
-#[derive(Clone)]
-struct DeviceChoice {
-    value: Option<String>,
-    title: SharedString,
-}
-
-impl SelectItem for DeviceChoice {
-    type Value = Option<String>;
-
-    fn title(&self) -> SharedString {
-        self.title.clone()
-    }
-
-    fn value(&self) -> &Option<String> {
-        &self.value
+    fn value(&self) -> &T {
+        &self.0.value
     }
 }
 
-/// The fallback option first, then connected devices; a saved device that is unplugged stays
-/// selectable so the setting isn't silently lost.
-fn device_choices(
-    fallback: &str,
-    devices: &[AudioDevice],
-    current: Option<&str>,
-) -> Vec<DeviceChoice> {
-    let mut choices = vec![DeviceChoice {
-        value: None,
-        title: fallback.to_string().into(),
-    }];
-    choices.extend(devices.iter().map(|d| DeviceChoice {
-        value: Some(d.id.clone()),
-        title: d.name.clone().into(),
-    }));
-    if let Some(current) = current
-        && !devices.iter().any(|d| d.id.eq_ignore_ascii_case(current))
-    {
-        choices.push(DeviceChoice {
-            value: Some(current.to_string()),
-            title: "Saved microphone – not connected".into(),
-        });
-    }
-    choices
-}
+type Choices<T> = SearchableVec<Listed<T>>;
 
-#[derive(Clone)]
-struct MonitorChoice {
-    index: u32,
-    title: SharedString,
-}
-
-impl SelectItem for MonitorChoice {
-    type Value = u32;
-
-    fn title(&self) -> SharedString {
-        self.title.clone()
-    }
-
-    fn value(&self) -> &u32 {
-        &self.index
-    }
-}
-
-/// Open windows that aren't in the games list yet.
-fn capture_choices(windows: &[protocol::OpenWindow], listed: &[GameRow]) -> Vec<CaptureChoice> {
-    windows
-        .iter()
-        .map(|w| &w.target)
-        .enumerate()
-        .filter(|(_, w)| {
-            !listed
-                .iter()
-                .any(|g| games::manual_match(&g.target, &w.executable, &w.title))
-        })
-        .map(|(ix, w)| CaptureChoice {
-            value: ix,
-            title: format!("{} ({})", w.title, w.executable).into(),
-        })
-        .collect()
-}
-
-/// The saved monitor stays selectable even when it's unplugged or the recorder isn't running.
-fn monitor_choices(names: &[String], current: u32) -> Vec<MonitorChoice> {
-    let mut choices: Vec<MonitorChoice> = (0u32..)
-        .zip(names)
-        .map(|(index, name)| MonitorChoice {
-            index,
-            title: name.clone().into(),
-        })
-        .collect();
-    if current as usize >= names.len() {
-        choices.push(MonitorChoice {
-            index: current,
-            title: format!("Monitor {}", current + 1).into(),
-        });
-    }
-    choices
+fn listed<T: Clone + PartialEq + 'static>(choices: Vec<Choice<T>>) -> Choices<T> {
+    SearchableVec::new(choices.into_iter().map(Listed).collect::<Vec<_>>())
 }
 
 /// A level bar for a microphone; square-root scaling makes speech visible, not just shouts.
@@ -232,16 +139,6 @@ fn hotkey_text(stroke: &Keystroke) -> Option<String> {
     }
     parts.push(key);
     Some(parts.join("+"))
-}
-
-fn codec_hint(codec: VideoCodec) -> &'static str {
-    match codec {
-        VideoCodec::H264 => "Plays everywhere, including Discord embeds and older phones.",
-        VideoCodec::Hevc => {
-            "About 40% smaller. Needs HEVC support to play; Discord may not embed it."
-        }
-        VideoCodec::Av1 => "About 50% smaller. Plays in browsers and Discord; older devices can't.",
-    }
 }
 
 /// Text fields of one voice phrase row.
@@ -346,7 +243,7 @@ pub struct SettingsPanel {
     system_volume: Entity<SliderState>,
     discord_volume: Entity<SliderState>,
     audio_target: AudioTarget,
-    audio_select: Entity<SelectState<SearchableVec<AudioChoice>>>,
+    audio_select: Entity<SelectState<Choices<AudioTarget>>>,
     capture_discord: bool,
     audio_levels: AudioLevels,
     #[cfg(windows)]
@@ -362,13 +259,13 @@ pub struct SettingsPanel {
     library: Library,
     windows: Vec<protocol::OpenWindow>,
     windows_note: Option<SharedString>,
-    capture: Entity<SelectState<SearchableVec<CaptureChoice>>>,
-    monitor_select: Entity<SelectState<SearchableVec<MonitorChoice>>>,
+    capture: Entity<SelectState<Choices<usize>>>,
+    monitor_select: Entity<SelectState<Choices<u32>>>,
     microphones: Vec<AudioDevice>,
     mic_device: Option<String>,
     voice_device: Option<String>,
-    mic_select: Entity<SelectState<SearchableVec<DeviceChoice>>>,
-    voice_select: Entity<SelectState<SearchableVec<DeviceChoice>>>,
+    mic_select: Entity<SelectState<Choices<Option<String>>>>,
+    voice_select: Entity<SelectState<Choices<Option<String>>>>,
     capture_system_audio: bool,
     capture_mic: bool,
     separate_audio_tracks: bool,
@@ -411,7 +308,7 @@ impl SettingsPanel {
         Self::schedule_updates(cx);
         cx.spawn_in(window, async move |this, cx| {
             let first_run = !protocol::config_path().exists();
-            let (config, warning) = cx.background_spawn(async { load_current_config() }).await;
+            let (config, warning) = cx.background_spawn(async { config::load() }).await;
             this.update_in(cx, |panel, window, cx| {
                 panel.load(config, warning, window, cx);
                 if first_run {
@@ -442,7 +339,7 @@ impl SettingsPanel {
         let mut subscriptions = vec![
             cx.subscribe(
                 &audio_select,
-                |panel, _, event: &SelectEvent<SearchableVec<AudioChoice>>, cx| {
+                |panel, _, event: &SelectEvent<Choices<AudioTarget>>, cx| {
                     if let SelectEvent::Confirm(Some(target)) = event {
                         panel.audio_target = target.clone();
                         if !panel.can_split_discord() {
@@ -454,7 +351,7 @@ impl SettingsPanel {
             ),
             cx.subscribe(
                 &mic_select,
-                |this, _, event: &SelectEvent<SearchableVec<DeviceChoice>>, cx| {
+                |this, _, event: &SelectEvent<Choices<Option<String>>>, cx| {
                     if let SelectEvent::Confirm(Some(value)) = event {
                         this.mic_device = value.clone();
                         cx.notify();
@@ -463,7 +360,7 @@ impl SettingsPanel {
             ),
             cx.subscribe(
                 &voice_select,
-                |this, _, event: &SelectEvent<SearchableVec<DeviceChoice>>, cx| {
+                |this, _, event: &SelectEvent<Choices<Option<String>>>, cx| {
                     if let SelectEvent::Confirm(Some(value)) = event {
                         this.voice_device = value.clone();
                         cx.notify();
@@ -473,12 +370,12 @@ impl SettingsPanel {
             cx.subscribe_in(
                 &capture,
                 window,
-                |this, _, event: &SelectEvent<SearchableVec<CaptureChoice>>, window, cx| {
+                |this, _, event: &SelectEvent<Choices<usize>>, window, cx| {
                     let SelectEvent::Confirm(Some(key)) = event else {
                         return;
                     };
                     if let Some(entry) = this.windows.get(*key).cloned() {
-                        let mut row = GameRow::new(entry.target, None, false, window, cx);
+                        let mut row = library::game_row(entry.target, None, false, window, cx);
                         row.use_window_icon(entry.binary);
                         this.games.push(row);
                         this.added(window, cx);
@@ -489,7 +386,7 @@ impl SettingsPanel {
             ),
             cx.subscribe(
                 &monitor_select,
-                |this, _, event: &SelectEvent<SearchableVec<MonitorChoice>>, cx| {
+                |this, _, event: &SelectEvent<Choices<u32>>, cx| {
                     if let SelectEvent::Confirm(Some(index)) = event {
                         this.monitor = *index;
                         cx.notify();
@@ -754,15 +651,15 @@ impl SettingsPanel {
 
     fn rebuild_capture_choices(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.rebuild_audio_choices(window, cx);
-        let choices = capture_choices(&self.windows, &self.games);
+        let choices = game_list::addable(&self.windows, &self.games);
         self.capture.update(cx, |state, cx| {
-            state.set_items(SearchableVec::new(choices), window, cx);
+            state.set_items(listed(choices), window, cx);
             state.set_selected_index(None, window, cx);
         });
-        let monitors = monitor_choices(&self.monitors, self.monitor);
+        let monitors = config::monitor_choices(&self.monitors, self.monitor);
         let monitor = self.monitor;
         self.monitor_select.update(cx, |state, cx| {
-            state.set_items(SearchableVec::new(monitors), window, cx);
+            state.set_items(listed(monitors), window, cx);
             state.set_selected_value(&monitor, window, cx);
         });
         for (select, fallback, current) in [
@@ -777,9 +674,9 @@ impl SettingsPanel {
                 self.voice_device.clone(),
             ),
         ] {
-            let choices = device_choices(fallback, &self.microphones, current.as_deref());
+            let choices = config::device_choices(fallback, &self.microphones, current.as_deref());
             select.update(cx, |state, cx| {
-                state.set_items(SearchableVec::new(choices), window, cx);
+                state.set_items(listed(choices), window, cx);
                 state.set_selected_value(&current, window, cx);
             });
         }
@@ -962,7 +859,7 @@ impl SettingsPanel {
         self.games.clear();
         for game in &config.games {
             self.games
-                .push(GameRow::new(game.clone(), None, false, window, cx));
+                .push(library::game_row(game.clone(), None, false, window, cx));
         }
         for rule in &config.game_rules {
             let target = WindowTarget {
@@ -970,7 +867,7 @@ impl SettingsPanel {
                 executable: String::new(),
                 quality: rule.quality,
             };
-            self.games.push(GameRow::new(
+            self.games.push(library::game_row(
                 target,
                 Some(rule.id.clone()),
                 rule.ignored,
@@ -1122,7 +1019,7 @@ impl SettingsPanel {
                 if self.setup == Some(Step::Storage)
                     && matches!(
                         field_for_error(&e),
-                        Some("Clips folder" | "Limit folder size" | "Delete old clips")
+                        Some(Field::ClipsFolder | Field::FolderSizeLimit | Field::AgeLimit)
                     )
                 {
                     self.message = Some(Message::Error(e.into()));
@@ -1137,16 +1034,13 @@ impl SettingsPanel {
                 }
                 self.show_game_error(&e, window, cx);
                 let target = match field_for_error(&e) {
-                    Some("Frame rate") => Some(&self.fps),
-                    Some("Bitrate") => Some(&self.bitrate_kbps),
-                    Some("Replay length") => Some(&self.replay_seconds),
-                    Some(field) if SHORTCUT_LABELS.contains(&field) => SHORTCUT_LABELS
-                        .iter()
-                        .position(|label| *label == field)
-                        .map(|i| &self.hotkeys[i]),
-                    Some("Clips folder") => Some(&self.clips_dir),
-                    Some("Limit folder size") => Some(&self.cleanup_gb),
-                    Some("Delete old clips") => Some(&self.cleanup_days),
+                    Some(Field::FrameRate) => Some(&self.fps),
+                    Some(Field::Bitrate) => Some(&self.bitrate_kbps),
+                    Some(Field::ReplayLength) => Some(&self.replay_seconds),
+                    Some(Field::Shortcut(index)) => Some(&self.hotkeys[index]),
+                    Some(Field::ClipsFolder) => Some(&self.clips_dir),
+                    Some(Field::FolderSizeLimit) => Some(&self.cleanup_gb),
+                    Some(Field::AgeLimit) => Some(&self.cleanup_days),
                     _ => None,
                 };
                 if let Some(field) = target {
@@ -1155,7 +1049,7 @@ impl SettingsPanel {
                         s.select_all(window, cx)
                     })
                 }
-                self.invalid = field_for_error(&e).map(|field| (field, e.clone().into()));
+                self.invalid = field_for_error(&e).map(|field| (field.label(), e.clone().into()));
                 self.message = Some(Message::Error(e.into()));
                 cx.notify();
                 return;
@@ -1168,7 +1062,7 @@ impl SettingsPanel {
 
         cx.spawn(async move |this, cx| {
             let outcome = cx
-                .background_spawn(async move { apply_config(config) })
+                .background_spawn(async move { config::apply(config) })
                 .await;
             this.update(cx, |panel, cx| {
                 panel.applying = false;
@@ -1196,7 +1090,8 @@ impl SettingsPanel {
                         if let Some(section) = section_for_error(&e) {
                             panel.section = section;
                         }
-                        panel.invalid = field_for_error(&e).map(|field| (field, e.clone().into()));
+                        panel.invalid =
+                            field_for_error(&e).map(|field| (field.label(), e.clone().into()));
                         panel.message = Some(Message::Error(e.into()));
                     }
                 }
@@ -1217,107 +1112,6 @@ impl SettingsPanel {
         }
         cx.notify();
     }
-}
-
-/// Prefers the running recorder's live config; otherwise the saved file. The second value
-/// is a warning for anything that went wrong along the way.
-fn load_current_config() -> (Config, Option<String>) {
-    let recorder_error = match protocol::send(&Request::GetConfig) {
-        Ok(Response::Config(config)) => return (config, None),
-        Ok(Response::Error(e)) => Some(e),
-        Ok(other) => Some(format!("unexpected response {other:?}")),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => Some(e.to_string()),
-    };
-    match (protocol::load_config(), recorder_error) {
-        (Ok(config), None) => (config, None),
-        (Ok(config), Some(e)) => (
-            config,
-            Some(format!(
-                "Couldn't read settings from the recorder ({e}). Showing the saved config file."
-            )),
-        ),
-        (Err(e), _) => (
-            Config::default(),
-            Some(format!(
-                "Couldn't read the config file ({e}). Showing defaults."
-            )),
-        ),
-    }
-}
-
-fn apply_config(config: Config) -> Result<(Config, &'static str), String> {
-    let needs_app_audio = config.capture_discord
-        || (config.capture_system_audio && config.audio_target != AudioTarget::Desktop);
-    if config.screenshots_only || needs_app_audio {
-        match protocol::send(&Request::Capabilities) {
-            Ok(Response::Capabilities(c)) if config.screenshots_only && !c.configurable_replay => {
-                return Err(
-                    "Restart Chroma with the updated service to use screenshots only.".into(),
-                );
-            }
-            Ok(Response::Capabilities(c)) if config.screenshots_only || c.per_app_audio => {}
-            Err(e)
-                if e.kind() == io::ErrorKind::NotFound
-                    && (cfg!(windows) || config.screenshots_only) => {}
-            Err(e) => return Err(format!("Couldn't reach the recorder: {e}")),
-            _ => return Err("Update the recorder to use per-app audio.".into()),
-        }
-    }
-    match protocol::send(&Request::SetConfig(Box::new(config.clone()))) {
-        Ok(Response::Ok) => Ok((config, "Applied to Chroma.")),
-        Ok(Response::Config(applied)) => Ok((applied, "Applied to Chroma.")),
-        Ok(Response::Error(e)) => Err(e),
-        Ok(other) => Err(format!("Unexpected response from the recorder: {other:?}")),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => protocol::save_config(&config)
-            .map(|()| {
-                (
-                    config,
-                    "Saved. Changes take effect when Chroma starts in the tray.",
-                )
-            })
-            .map_err(|e| format!("Couldn't save the config file: {e}")),
-        Err(e) => Err(format!("Couldn't reach the recorder: {e}")),
-    }
-}
-
-/// The settings row a validation message is about; messages start with the field's name.
-fn field_for_error(message: &str) -> Option<&'static str> {
-    let message = message.to_lowercase();
-    let starts = |prefix: &str| message.starts_with(prefix);
-    Some(if starts("game") {
-        "Games"
-    } else if starts("replay length") {
-        "Replay length"
-    } else if starts("frame rate") {
-        "Frame rate"
-    } else if starts("bitrate") {
-        "Bitrate"
-    } else if starts("output height") {
-        "Resolution"
-    } else if starts("mic volume") {
-        "Mic volume"
-    } else if let Some(label) = SHORTCUT_LABELS
-        .into_iter()
-        .find(|label| starts(&label.to_lowercase()))
-    {
-        label
-    } else if message.contains("hotkey") {
-        "Save hotkey"
-    } else if starts("clips folder") {
-        "Clips folder"
-    } else if starts("folder size limit") {
-        "Limit folder size"
-    } else if starts("age limit") {
-        "Delete old clips"
-    } else if message.contains("voice phrase")
-        || starts("the length for")
-        || message.starts_with('"')
-    {
-        "Phrases"
-    } else {
-        return None;
-    })
 }
 
 /// The section holding the field a validation message names (messages start with the field label).
@@ -1533,8 +1327,13 @@ impl SettingsPanel {
             .into_any_element(),
         );
         rows.push(
-            self.row("Codec", Some(codec_hint(self.codec).into()), codec, cx)
-                .into_any_element(),
+            self.row(
+                "Codec",
+                Some(config::codec_hint(self.codec).into()),
+                codec,
+                cx,
+            )
+            .into_any_element(),
         );
         rows
     }
@@ -2108,27 +1907,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validation_errors_point_at_their_row() {
-        assert_eq!(
-            field_for_error("Game bitrate for Fortnite must be between 1000 and 150000"),
-            Some("Games")
-        );
-        assert_eq!(
-            field_for_error("Bitrate must be a whole number."),
-            Some("Bitrate")
-        );
-        assert_eq!(
-            field_for_error("unknown key \"Q2\" in hotkey"),
-            Some("Save hotkey")
-        );
-        assert_eq!(
-            field_for_error("Age limit must be between 1 and 3650"),
-            Some("Delete old clips")
-        );
-        assert_eq!(field_for_error("Settings are still loading."), None);
-    }
-
-    #[test]
     fn key_presses_become_hotkey_text() {
         let stroke = |text: &'static str| Keystroke::parse(text).unwrap();
         assert_eq!(hotkey_text(&stroke("alt-f10")).as_deref(), Some("Alt+F10"));
@@ -2163,40 +1941,5 @@ mod tests {
             Some(SettingsSection::Voice)
         );
         assert_eq!(section("Settings are still loading."), None);
-    }
-
-    #[test]
-    fn device_choices_keep_an_unplugged_saved_device() {
-        let devices = vec![AudioDevice {
-            id: "{0.0.1}.{a}".into(),
-            name: "Voicemeeter Out B1".into(),
-        }];
-        let choices = device_choices(
-            crate::platform::DEFAULT_DEVICE,
-            &devices,
-            Some("{0.0.1}.{gone}"),
-        );
-        assert_eq!(choices.len(), 3);
-        assert_eq!(choices[0].value, None);
-        assert_eq!(choices[1].title.as_ref(), "Voicemeeter Out B1");
-        assert!(choices[2].title.ends_with("not connected"));
-        assert_eq!(
-            device_choices(
-                crate::platform::DEFAULT_DEVICE,
-                &devices,
-                Some("{0.0.1}.{A}")
-            )
-            .len(),
-            2
-        );
-    }
-
-    #[test]
-    fn unplugged_monitor_stays_selectable() {
-        let names = vec!["Monitor 1 · 2560×1440 (primary)".to_string()];
-        assert_eq!(monitor_choices(&names, 0).len(), 1);
-        let choices = monitor_choices(&names, 2);
-        assert_eq!(choices.len(), 2);
-        assert_eq!(choices[1].title.as_ref(), "Monitor 3");
     }
 }

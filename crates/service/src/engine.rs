@@ -328,19 +328,7 @@ impl Engine {
             crate::video::check_encoder(config.codec)?;
         }
         protocol::save_config(&config).context("writing config file")?;
-        let needs_restart = Config {
-            hotkey: state.config.hotkey.clone(),
-            screenshot_hotkeys: state.config.screenshot_hotkeys.clone(),
-            clips_dir: state.config.clips_dir.clone(),
-            voice_clip: state.config.voice_clip,
-            voice_phrases: state.config.voice_phrases.clone(),
-            voice_device: state.config.voice_device.clone(),
-            notify_on_save: state.config.notify_on_save,
-            cleanup_max_gb: state.config.cleanup_max_gb,
-            cleanup_max_days: state.config.cleanup_max_days,
-            ..config.clone()
-        } != state.config
-            || state.pipeline.is_none();
+        let needs_restart = state.config.clears_replay(&config) || state.pipeline.is_none();
         let mode_changed = config.screenshots_only != state.config.screenshots_only;
         if mode_changed && !config.screenshots_only {
             std::thread::spawn(crate::discovery::refresh);
