@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 
 use library::session::ClipAction;
 
+use crate::shared::settings::Action;
+
 /// What an error is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Key {
@@ -11,8 +13,13 @@ pub enum Key {
     StartRecorder,
     SaveClip,
     Screenshot,
-    Startup,
-    ClipsFolder,
+    Source,
+    Settings(Action),
+    SaveCopy,
+    SaveAs,
+    Share,
+    /// The levels or tracks of the open clip.
+    Audio,
     Clip(ClipAction),
 }
 
@@ -90,13 +97,23 @@ mod tests {
             None
         );
         errors.finish(Key::SaveClip, None, Err("denied".into()));
-        errors.finish(Key::Startup, None, Err("read-only".into()));
+        errors.finish(
+            Key::Settings(Action::Startup),
+            None,
+            Err("read-only".into()),
+        );
         assert_eq!(errors.text(Key::SaveClip), Some("denied"));
-        assert_eq!(errors.text(Key::Startup), Some("read-only"));
+        assert_eq!(
+            errors.text(Key::Settings(Action::Startup)),
+            Some("read-only")
+        );
 
         errors.dismiss(Key::SaveClip);
         assert_eq!(errors.text(Key::SaveClip), None);
-        assert_eq!(errors.text(Key::Startup), Some("read-only"));
+        assert_eq!(
+            errors.text(Key::Settings(Action::Startup)),
+            Some("read-only")
+        );
     }
 
     #[test]

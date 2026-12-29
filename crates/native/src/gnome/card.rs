@@ -120,9 +120,37 @@ pub enum Event {
         range: bool,
     },
     Favorite,
+    /// The pointer moves over it.
+    Hover,
+    Leave,
     Open,
     /// Open the menu here, in the coordinates of `Card::widget`.
     Menu(f64, f64),
+}
+
+/// Where and when a card was pressed. GTK doesn't count a second press if the first one made the list
+/// scroll, because it is at another place of the card then.
+#[derive(Clone, Copy)]
+struct Press {
+    time: u32,
+    position: (f64, f64),
+}
+
+impl Press {
+    fn of(click: &gtk::GestureClick) -> Option<Self> {
+        let event = click.current_event()?;
+        Some(Self {
+            time: event.time(),
+            position: event.position()?,
+        })
+    }
+
+    fn repeats(self, last: Self, settings: &gtk::Settings) -> bool {
+        let distance = f64::from(settings.gtk_double_click_distance());
+        self.time.wrapping_sub(last.time) <= settings.gtk_double_click_time() as u32
+            && (self.position.0 - last.position.0).abs() <= distance
+            && (self.position.1 - last.position.1).abs() <= distance
+    }
 }
 
 /// Whether a click with these keys held picks a card, and then whether it picks a range.
@@ -137,6 +165,9 @@ pub struct Card {
     face: gtk::Box,
     placeholder: gtk::Image,
     picture: gtk::Picture,
+    playing: gtk::Picture,
+    progress: gtk::ProgressBar,
+    text: gtk::Box,
     title: gtk::Label,
     details: gtk::Label,
     favorite: gtk::Button,
@@ -158,9 +189,20 @@ impl Card {
             .css_classes(["dim-label"])
             .accessible_role(gtk::AccessibleRole::Presentation)
             .build();
-        let picture = gtk::Picture::builder()
-            .content_fit(gtk::ContentFit::Cover)
+        let [picture, playing] = [true, false].map(|visible| {
+            gtk::Picture::builder()
+                .content_fit(gtk::ContentFit::Cover)
+                .accessible_role(gtk::AccessibleRole::Presentation)
+                .visible(visible)
+                // Hiding it while it is pressed would confuse GTK.
+                .can_target(false)
+                .build()
+        });
+        let progress = gtk::ProgressBar::builder()
+            .css_classes(["clip-progress"])
+            .valign(gtk::Align::End)
             .accessible_role(gtk::AccessibleRole::Presentation)
+            .visible(false)
             .build();
         let title = gtk::Label::builder()
             .xalign(0.0)
@@ -191,7 +233,7 @@ impl Card {
             .focusable(true)
             .accessible_role(gtk::AccessibleRole::Button)
             .build();
-        let preview = Preview::new(&placeholder, &picture);
+        let preview = Preview::new(&placeholder, &picture, &playing, &progress);
         // Cards side by side may differ by a pixel in width, and so in height.
         preview.set_vexpand(true);
         face.append(&preview);
@@ -223,6 +265,9 @@ impl Card {
             face,
             placeholder,
             picture,
+            playing,
+            progress,
+            text,
             title,
             details,
             favorite,
@@ -260,19 +305,26 @@ impl Card {
         });
 
         let click = gtk::GestureClick::new();
+        let last = Cell::new(None::<Press>);
         click.connect_pressed(clone!(
             #[weak(rename_to = face)]
             self.face,
             #[strong]
             send,
-            move |click, presses, _, _| {
+            move |click, _, _, _| {
                 let picks = pick(click.current_event_state());
+                let press = Press::of(click).filter(|_| picks.is_none());
+                let double = match (last.take(), press) {
+                    (Some(last), Some(press)) => press.repeats(last, &face.settings()),
+                    _ => false,
+                };
+                last.set(press.filter(|_| !double));
                 if let Some(range) = picks {
                     // Before the focus makes this card the current one.
                     send(Event::Pick { range });
                 }
                 face.grab_focus();
-                if presses == 2 && picks.is_none() {
+                if double {
                     send(Event::Open);
                 }
             }
@@ -310,6 +362,14 @@ impl Card {
             self,
             move |_| this.show_check()
         ));
+        self.pointer.connect_motion({
+            let send = send.clone();
+            move |_, _, _| send(Event::Hover)
+        });
+        self.pointer.connect_leave({
+            let send = send.clone();
+            move |_| send(Event::Leave)
+        });
         self.root.add_controller(self.pointer.clone());
         let secondary = gtk::GestureClick::builder()
             .button(gdk::BUTTON_SECONDARY)
@@ -334,6 +394,10 @@ impl Card {
         self.root.upcast_ref()
     }
 
+    pub fn allow_tooltip(&self, allow: bool) {
+        self.text.set_has_tooltip(allow);
+    }
+
     pub fn shows(&self, path: &Path) -> bool {
         self.clip
             .borrow()
@@ -348,6 +412,7 @@ impl Card {
     pub fn show(&self, clip: &Clip) {
         if !self.shows(&clip.path) {
             self.reset_gestures();
+            self.show_playing(None);
         }
         let icon = if clip.screenshot() {
             SCREENSHOT_ICON
@@ -356,7 +421,8 @@ impl Card {
         };
         self.placeholder.set_icon_name(Some(icon));
         self.title.set_label(&clip.display_title());
-        self.root.set_tooltip_text(Some(&clip.name));
+        // Not over the picture, where a clip plays.
+        self.text.set_tooltip_text(Some(&clip.name));
         self.root.set_visible(true);
         let name = accessible_name(clip);
         self.face
@@ -372,6 +438,7 @@ impl Card {
     pub fn clear(&self) {
         self.reset_gestures();
         self.clip.take();
+        self.show_playing(None);
         self.picture.set_paintable(gdk::Paintable::NONE);
         self.root.set_visible(false);
     }
@@ -430,6 +497,17 @@ impl Card {
         self.details.set_label(&details);
         self.face
             .update_property(&[accessible::Property::Description(&details)]);
+    }
+
+    /// Shows a frame of the clip, at this fraction of it, over the picture.
+    pub fn show_playing(&self, frame: Option<(gdk::Texture, f32)>) {
+        self.playing.set_visible(frame.is_some());
+        self.progress.set_visible(frame.is_some());
+        self.playing
+            .set_paintable(frame.as_ref().map(|(texture, _)| texture));
+        if let Some((_, progress)) = frame {
+            self.progress.set_fraction(progress.into());
+        }
     }
 
     /// A focus ring goes away after some seconds, so the selected card looks like a selected item.

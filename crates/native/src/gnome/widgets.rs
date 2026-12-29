@@ -11,7 +11,7 @@ mod imp {
 
     #[derive(Default)]
     pub struct Preview {
-        pub children: OnceCell<[gtk::Widget; 2]>,
+        pub children: OnceCell<[gtk::Widget; 4]>,
     }
 
     #[glib::object_subclass]
@@ -99,18 +99,27 @@ mod imp {
 }
 
 glib::wrapper! {
-    /// A picture over its placeholder, always 16:9.
+    /// A picture over its placeholder and under what plays over it, always 16:9.
     pub struct Preview(ObjectSubclass<imp::Preview>)
         @extends gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
 }
 
 impl Preview {
-    pub fn new(placeholder: &gtk::Image, picture: &gtk::Picture) -> Self {
+    pub fn new(
+        placeholder: &gtk::Image,
+        picture: &gtk::Picture,
+        playing: &gtk::Picture,
+        progress: &gtk::ProgressBar,
+    ) -> Self {
         let preview: Self = glib::Object::new();
-        let children = [placeholder.clone().upcast(), picture.clone().upcast()];
+        let children: [gtk::Widget; 4] = [
+            placeholder.clone().upcast(),
+            picture.clone().upcast(),
+            playing.clone().upcast(),
+            progress.clone().upcast(),
+        ];
         for child in &children {
-            let child: &gtk::Widget = child;
             child.set_parent(&preview);
         }
         _ = preview.imp().children.set(children);

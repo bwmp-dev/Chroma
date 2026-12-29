@@ -9,15 +9,18 @@ use gtk::glib::{self, BoxedAnyObject, Propagation, clone};
 use gtk::{gdk, gio, graphene};
 use library::browse::{self, Filter, Library as Contents, Row};
 use library::clips::Clip;
+use library::preview::HOVER_DELAY;
 use library::selection::Selection;
 use library::session::{Change, ClipAction, Session};
 use library::thumbnail::{self, Cache};
 
 use super::card::{self, Card};
+use super::details::texture;
 use super::games::GameFilter;
 use super::keys::{self, Command, Held, Motion};
 use super::shelf::{self, Shelf, Splice};
 use super::widgets::Grid;
+use crate::shared::hover::{Hover, Preview};
 
 const CLIP_ICON: &str = "video-x-generic-symbolic";
 /// The least width of a card, and the space around each.
@@ -204,6 +207,8 @@ pub struct LibraryPage {
     selection: RefCell<Selection>,
     thumbnails: RefCell<Cache<gdk::Texture>>,
     loading: Cell<bool>,
+    hover: RefCell<Hover>,
+    preview: RefCell<Option<Preview>>,
     view: RefCell<Option<View>>,
     /// As `visible` last found it.
     visible: RefCell<Range<usize>>,
@@ -252,6 +257,8 @@ impl LibraryPage {
             selection: RefCell::default(),
             thumbnails: RefCell::default(),
             loading: Cell::new(false),
+            hover: RefCell::default(),
+            preview: RefCell::default(),
             view: RefCell::default(),
             visible: RefCell::default(),
             changing: Cell::new(false),
@@ -310,7 +317,15 @@ impl LibraryPage {
         self.scroll.vadjustment().connect_value_changed(clone!(
             #[weak(rename_to = this)]
             self,
-            move |_| this.load_thumbnails()
+            move |_| {
+                this.stop_preview();
+                this.load_thumbnails();
+            }
+        ));
+        self.list.connect_unmap(clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| this.stop_preview()
         ));
 
         let shortcuts = gtk::ShortcutController::new();
@@ -341,7 +356,7 @@ impl LibraryPage {
             self,
             move |_| {
                 for card in this.cards() {
-                    card.widget().set_has_tooltip(true);
+                    card.allow_tooltip(true);
                 }
                 this.focus_selected();
             }
@@ -362,6 +377,16 @@ impl LibraryPage {
 
     pub fn connect_select(&self, on_select: impl Fn(Select) + 'static) {
         _ = self.on_select.set(Box::new(on_select));
+    }
+
+    /// Whether the last key press is the repeat of a held key.
+    pub fn is_key_repeating(&self) -> bool {
+        self.held.repeating()
+    }
+
+    /// Makes a clip the one that gets the focus when its page is closed.
+    pub fn select_card(&self, path: &Path) {
+        self.select(path.into());
     }
 
     /// Notices which keys are held anywhere in the window.
@@ -454,6 +479,7 @@ impl LibraryPage {
             self.load_thumbnails();
             return;
         };
+        self.stop_preview();
         let at_top = self.scroll.vadjustment().value() == 0.0;
         // Taking the focus again scrolls to its card, unless this row is scrolled to after that.
         let seen = self.first_seen();
@@ -800,7 +826,88 @@ impl LibraryPage {
         }
     }
 
-    fn card_event(&self, path: PathBuf, event: card::Event) {
+    /// Plays a clip on its card once the pointer has rested on it.
+    fn hover(self: &Rc<Self>, path: PathBuf) {
+        if self.hover.borrow().is_over(&path) {
+            return;
+        }
+        self.stop_preview();
+        let clip = self.card(&path).and_then(|card| card.clip());
+        let is_video = clip.is_some_and(|clip| !clip.screenshot());
+        if !is_video || !self.list.settings().is_gtk_enable_animations() {
+            return;
+        }
+        let Some(number) = self.hover.borrow_mut().enter(path) else {
+            return;
+        };
+        glib::timeout_add_local_once(
+            HOVER_DELAY,
+            clone!(
+                #[weak(rename_to = this)]
+                self,
+                move || {
+                    this.hover.borrow_mut().rested(number);
+                    this.start_preview();
+                }
+            ),
+        );
+    }
+
+    fn start_preview(self: &Rc<Self>) {
+        let hover = self.hover.borrow();
+        let Some((path, number)) = hover.playing() else {
+            return;
+        };
+        let last = self.preview.borrow().as_ref().map(|preview| preview.number);
+        if last == Some(number) {
+            return;
+        }
+        let Some(clip) = self.card(path).and_then(|card| card.clip()) else {
+            return;
+        };
+        let thumbnails = self.thumbnails.borrow();
+        let duration = thumbnails
+            .get(&clip)
+            .and_then(|thumbnail| thumbnail.duration);
+        let (sender, frames) = async_channel::unbounded();
+        let ready = move |number| sender.try_send(number).is_ok();
+        let preview = Preview::start(number, clip.path, duration.unwrap_or_default(), ready);
+        self.preview.replace(Some(preview));
+        let this = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            while let Ok(number) = frames.recv().await {
+                let Some(this) = this.upgrade() else {
+                    return;
+                };
+                this.show_preview(number);
+            }
+        });
+    }
+
+    fn show_preview(&self, number: u32) {
+        let mut preview = self.preview.borrow_mut();
+        let Some(preview) = preview.as_mut().filter(|preview| preview.number == number) else {
+            return;
+        };
+        preview.show(number);
+        let card = self.hover.borrow().over().and_then(|path| self.card(path));
+        if let Some(card) = card
+            && let Some((image, progress)) = &preview.shown
+        {
+            card.show_playing(Some((texture(image, false), *progress)));
+        }
+    }
+
+    fn stop_preview(&self) {
+        self.hover.borrow_mut().stop();
+        if self.preview.take().is_some() {
+            for card in self.cards() {
+                card.show_playing(None);
+            }
+        }
+    }
+
+    fn card_event(self: &Rc<Self>, path: PathBuf, event: card::Event) {
         match event {
             card::Event::Focused if self.changing.get() => {}
             card::Event::Focused => self.select(path),
@@ -818,6 +925,12 @@ impl LibraryPage {
                     Select::Toggle(path.clone(), None)
                 });
                 self.focus(&path);
+            }
+            card::Event::Hover => self.hover(path),
+            card::Event::Leave => {
+                if self.hover.borrow().is_over(&path) {
+                    self.stop_preview();
+                }
             }
             card::Event::Open => self.act(ClipAction::Open, path),
             card::Event::Favorite => self.act(ClipAction::Favorite, path),
@@ -866,17 +979,18 @@ impl LibraryPage {
         let Some(card) = self.card(path) else {
             return;
         };
-        let card = card.widget();
+        let widget = card.widget();
         let (x, y) = at.unwrap_or_else(|| {
-            let (width, height) = (card.width(), card.height());
+            let (width, height) = (widget.width(), widget.height());
             (f64::from(width) / 2.0, f64::from(height) / 2.0)
         });
         let point = graphene::Point::new(x as f32, y as f32);
-        let Some(point) = card.compute_point(&self.grid, &point) else {
+        let Some(point) = widget.compute_point(&self.grid, &point) else {
             return;
         };
+        self.stop_preview();
         // It would cover the menu.
-        card.set_has_tooltip(false);
+        card.allow_tooltip(false);
         let menu = self.grid.menu();
         menu.set_menu_model(Some(&self.menu(path)));
         menu.set_pointing_to(Some(&gdk::Rectangle::new(

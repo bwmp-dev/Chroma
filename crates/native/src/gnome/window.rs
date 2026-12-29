@@ -6,23 +6,34 @@ use std::time::Duration;
 use std::{io, panic, thread};
 
 use adw::prelude::*;
-use gtk::glib::{self, clone};
+use gtk::glib::{self, Propagation, clone};
 use gtk::{accessible, gdk, gio};
 use library::batch::{Batch, Removal};
 use library::browse::{Filter, Library as Contents};
+use library::platform::capture_picker;
 use library::recorder::{self, RecorderState, query_status};
 use library::session::{self, Change, ClipAction, Event, Session, Work};
-use library::{clips, platform};
+use media::player::Player;
+use protocol::{SourceChoice, WindowTarget};
 
 use super::card::{
     DELETE_SELECTION, FAVORITE_SELECTION, MOVE_SELECTION, favorite_label, menu_actions,
 };
+use super::details::{BACK, DetailsPage};
 use super::dialogs::{self, RenameDialog};
 use super::library::{LibraryPage, Select};
 use super::notices::{Errors, Key};
 use super::recorder::{CommandButtons, Commands, Recorder, capture_label};
-use super::settings::{Settings, SettingsPage};
-use super::{APP_NAME, REPOSITORY};
+use super::settings::SettingsPage;
+use super::source::{self, ASK, OTHER, PICK, Source, SourceMenu};
+use super::{APP_ID, APP_NAME, REPOSITORY};
+use crate::shared::details::{Delivery, Details, Event as ClipEvent};
+use crate::shared::mixer::Mix;
+use crate::shared::settings::{Event as SettingsEvent, Settings};
+
+mod details;
+mod settings;
+use self::details::Leaving;
 
 const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 const NARROW_WIDTH: f64 = 600.0;
@@ -111,11 +122,15 @@ impl Navigation {
 struct State {
     navigation: Navigation,
     session: Session,
+    /// Covers the library while a clip is open.
+    details: Details,
     recorder: Recorder,
     settings: Settings,
     errors: Errors,
+    source: Source,
     /// As last shown.
     commands: Commands,
+    sources: Option<SourceMenu>,
 }
 
 impl State {
@@ -131,10 +146,23 @@ impl State {
     }
 
     fn commands(&self) -> Commands {
-        if self.navigation.page == Page::Settings {
+        if self.navigation.page == Page::Settings || self.details.path().is_some() {
             return Commands::default();
         }
         self.recorder.commands()
+    }
+
+    fn sources(&self) -> Option<SourceMenu> {
+        self.commands().save?;
+        let current = self.recorder.choice()?;
+        if capture_picker() {
+            return Some(SourceMenu::asking());
+        }
+        let games = self
+            .session
+            .config()
+            .map_or(&[][..], |config| &config.games);
+        Some(SourceMenu::new(&self.source, current, games))
     }
 }
 
@@ -220,12 +248,24 @@ pub struct Window {
     pages: gtk::Stack,
     library: Rc<LibraryPage>,
     selection: SelectionBar,
+    details: DetailsPage,
+    /// With the mix it plays, which has to outlive it.
+    player: RefCell<Option<(Player, Option<Mix>)>>,
+    /// What the player and other threads report about the open clip.
+    player_events: (
+        async_channel::Sender<Delivery>,
+        async_channel::Receiver<Delivery>,
+    ),
+    leaving: RefCell<Option<Leaving>>,
+    back: gtk::Button,
     choosing_folder: Cell<bool>,
     settings: SettingsPage,
     header_commands: CommandButtons,
     /// Takes the place of `header_commands` in a narrow window.
     bottom_commands: CommandButtons,
     captures: gio::Menu,
+    sources: gio::Menu,
+    pick_source: gio::SimpleAction,
     save_clip: gio::SimpleAction,
     /// Whether a dialog is about to be shown.
     opening_dialog: Cell<bool>,
@@ -269,29 +309,39 @@ impl Window {
         ));
 
         let captures = gio::Menu::new();
-        let header_commands = CommandButtons::new(&captures);
-        let bottom_commands = CommandButtons::new(&captures);
-        bottom_commands.label_screenshot();
+        let sources = gio::Menu::new();
+        let header_commands = CommandButtons::new(&captures, &sources);
+        let mut bottom_commands = CommandButtons::new(&captures, &sources);
+        bottom_commands.fill_row();
 
         let library = LibraryPage::new();
         let title = adw::WindowTitle::new("", "");
         let header = adw::HeaderBar::builder().title_widget(&title).build();
+        let back = gtk::Button::builder()
+            .icon_name("go-previous-symbolic")
+            .tooltip_text("Back")
+            .action_name(format!("win.{BACK}"))
+            .visible(false)
+            .build();
+        header.pack_start(&back);
         header.pack_start(&header_commands.start);
         header.pack_start(&header_commands.save);
+        header.pack_start(&header_commands.source.button);
         header.pack_end(&header_commands.screenshot);
+        let details = DetailsPage::new();
+        header.pack_end(details.commands());
         let game_bar = gtk::Box::builder().css_classes(["toolbar"]).build();
-        let bottom_bar = gtk::Box::builder()
-            .css_classes(["toolbar"])
-            .homogeneous(true)
-            .build();
+        let bottom_bar = gtk::Box::builder().css_classes(["toolbar"]).build();
         bottom_bar.append(&bottom_commands.start);
         bottom_bar.append(&bottom_commands.save);
+        bottom_bar.append(&bottom_commands.source.button);
         bottom_bar.append(&bottom_commands.screenshot);
 
         let settings = SettingsPage::new();
         let pages = gtk::Stack::new();
         pages.add_child(library.widget());
         pages.add_child(settings.widget());
+        pages.add_child(details.widget());
         let toasts = adw::ToastOverlay::new();
         let selection = SelectionBar::new();
         let page_and_bar = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -351,21 +401,33 @@ impl Window {
             pages,
             library,
             selection,
+            details,
+            player: RefCell::default(),
+            player_events: async_channel::unbounded(),
+            leaving: RefCell::default(),
+            back,
             choosing_folder: Cell::new(false),
             settings,
             header_commands,
             bottom_commands,
             captures,
+            sources,
+            pick_source: gio::SimpleAction::new_stateful(
+                PICK,
+                Some(glib::VariantTy::UINT32),
+                &OTHER.to_variant(),
+            ),
             save_clip: gio::SimpleAction::new("save-clip", None),
             opening_dialog: Cell::new(false),
             rename_dialog: RefCell::default(),
             state: RefCell::default(),
         });
         this.connect();
+        this.connect_details();
         this.place_game_filter();
         this.show_page();
         this.show_library(&[Change::Shown]);
-        this.show_settings();
+        this.connect_settings();
         this.query_status();
         this.library_event(Event::Tick);
         glib::timeout_add_local_once(
@@ -412,8 +474,10 @@ impl Window {
             #[weak(rename_to = this)]
             self,
             move |_, row| {
-                if let Some(row) = row {
-                    this.open(page_of(row));
+                let open = this.state.borrow().navigation.page;
+                // The row of the open page is also selected again after the user stays on it.
+                if let Some(page) = row.map(page_of).filter(|page| *page != open) {
+                    this.navigate(page);
                 }
             }
         ));
@@ -422,7 +486,7 @@ impl Window {
             #[weak(rename_to = this)]
             self,
             move |_, row| {
-                this.open(page_of(row));
+                this.navigate(page_of(row));
                 this.split.set_show_content(true);
             }
         ));
@@ -435,11 +499,19 @@ impl Window {
                 this.show_commands();
                 this.place_game_filter();
                 this.show_game_filter();
+                this.details.set_narrow(this.split.is_collapsed());
+                this.settings.set_narrow(this.split.is_collapsed());
+                this.show_settings();
+                this.show_details();
                 // The content loses the focus as it moves beside the sidebar.
                 if !this.split.is_collapsed() && this.split.shows_content() {
                     glib::idle_add_local_once(move || {
                         if !this.has_dialog() {
-                            this.library.focus_if_seen();
+                            if this.has_details() {
+                                this.focus_details();
+                            } else {
+                                this.library.focus_if_seen();
+                            }
                         }
                     });
                 }
@@ -451,7 +523,7 @@ impl Window {
             move |bar| {
                 if bar.is_search_mode() {
                     let page = this.state.borrow().navigation.library;
-                    this.open(page);
+                    this.navigate(page);
                 }
             }
         ));
@@ -462,7 +534,7 @@ impl Window {
             move |entry| {
                 if !entry.text().is_empty() {
                     let page = this.state.borrow().navigation.library;
-                    this.open(page);
+                    this.navigate(page);
                 }
             }
         ));
@@ -479,23 +551,56 @@ impl Window {
             self,
             move |_| this.split.set_show_content(true)
         ));
-        self.settings.autostart.connect_active_notify(clone!(
-            #[weak(rename_to = this)]
-            self,
-            move |row| this.toggle_autostart(row.is_active())
-        ));
-        self.settings.open_folder.connect_clicked(clone!(
-            #[weak(rename_to = this)]
-            self,
-            move |_| this.open_clips_folder()
-        ));
-
         self.save_clip.connect_activate(clone!(
             #[weak(rename_to = this)]
             self,
             move |_, _| this.save_clip()
         ));
+        self.window.connect_close_request(clone!(
+            #[weak(rename_to = this)]
+            self,
+            #[upgrade_or]
+            Propagation::Proceed,
+            move |_| {
+                if this.loss(true).is_none() {
+                    return Propagation::Proceed;
+                }
+                this.leave(true, |this| this.window.close());
+                Propagation::Stop
+            }
+        ));
         self.window.add_action(&self.save_clip);
+        self.pick_source.connect_activate(clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_, index| {
+                let index = index.and_then(|index| index.get::<u32>());
+                let state = this.state.borrow();
+                let choice = index.zip(state.sources.as_ref());
+                let choice = choice
+                    .and_then(|(index, sources)| sources.choice(index))
+                    .cloned();
+                drop(state);
+                if let Some(choice) = choice {
+                    this.choose_source(choice);
+                }
+            }
+        ));
+        self.window.add_action(&self.pick_source);
+        self.add_action(ASK, None, |this, _| {
+            this.choose_source(SourceChoice::Monitor)
+        });
+        for commands in [&self.header_commands, &self.bottom_commands] {
+            commands.source.button.connect_active_notify(clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |button| {
+                    this.state.borrow_mut().source.hold(button.is_active());
+                    // Choosing an item closes the menu before its action runs.
+                    glib::idle_add_local_once(move || this.show_commands());
+                }
+            ));
+        }
         self.add_action("start-recorder", None, |this, _| this.start_recorder());
         self.add_action(
             "screenshot",
@@ -563,6 +668,13 @@ impl Window {
         self.window.add_action(&action);
     }
 
+    fn set_action_enabled(&self, name: &str, enabled: bool) {
+        let action = self.window.lookup_action(name);
+        if let Some(action) = action.and_downcast::<gio::SimpleAction>() {
+            action.set_enabled(enabled);
+        }
+    }
+
     /// Opens a dialog, also from a menu. A dialog gives the focus back to where it was, and keys stop
     /// working if that is a menu closed since, so this waits until the menu has given it up.
     fn show_dialog(self: &Rc<Self>, dialog: &impl IsA<adw::Dialog>) {
@@ -601,22 +713,21 @@ impl Window {
         });
     }
 
+    /// Opens a page, unless the user stays on the open clip instead.
+    fn navigate(self: &Rc<Self>, page: Page) {
+        self.leave(true, move |this| this.open(page));
+    }
+
     fn open(self: &Rc<Self>, page: Page) {
+        self.close_details();
         if !self.state.borrow_mut().navigation.open(page) {
             return;
         }
-        if page == Page::Settings {
-            let read = self.state.borrow_mut().settings.open();
-            self.in_background(
-                || platform::autostart_enabled(APP_NAME),
-                move |this, enabled| {
-                    let mut state = this.state.borrow_mut();
-                    state.settings.autostart_loaded(read, enabled);
-                    drop(state);
-                    this.show_settings();
-                },
-            );
-        }
+        self.settings_event(if page == Page::Settings {
+            SettingsEvent::Open
+        } else {
+            SettingsEvent::Close
+        });
         self.show_page();
         self.filter_library();
     }
@@ -626,12 +737,14 @@ impl Window {
             return;
         }
         let page = self.state.borrow().navigation.library;
-        self.open(page);
-        if self.split.is_collapsed() {
-            self.split.set_show_content(false);
-        }
-        self.search_bar.set_search_mode(true);
-        self.search_entry.grab_focus();
+        self.leave(true, move |this| {
+            this.open(page);
+            if this.split.is_collapsed() {
+                this.split.set_show_content(false);
+            }
+            this.search_bar.set_search_mode(true);
+            this.search_entry.grab_focus();
+        });
     }
 
     /// Unlike a primary menu button's own shortcut, this also works while a narrow window hides the
@@ -651,8 +764,10 @@ impl Window {
             return;
         }
         let page = self.state.borrow().navigation.toggled_settings();
-        self.open(page);
-        self.split.set_show_content(true);
+        self.leave(true, move |this| {
+            this.open(page);
+            this.split.set_show_content(true);
+        });
     }
 
     /// Acts on the clip that a card or its menu showed, even if they show another one by now.
@@ -661,7 +776,7 @@ impl Window {
             return;
         }
         match action {
-            ClipAction::Open => self.run(Work::Open(path)),
+            ClipAction::Open => self.open_clip(path),
             ClipAction::Reveal => self.run(Work::Reveal(path)),
             ClipAction::Copy => self.copy(path),
             ClipAction::Favorite => self.library_event(Event::Favorite(path)),
@@ -752,14 +867,11 @@ impl Window {
             Batch::favorite(&session.selected_clips(), session.favorites()),
             Batch::Favorite(false)
         );
-        let on_library = state.navigation.page != Page::Settings;
+        let on_library = state.navigation.page != Page::Settings && state.details.path().is_none();
         drop(state);
         let ready = count > 0 && batch.is_none() && !self.choosing_folder.get();
         for name in [FAVORITE_SELECTION, MOVE_SELECTION, DELETE_SELECTION] {
-            let action = self.window.lookup_action(name);
-            if let Some(action) = action.and_downcast::<gio::SimpleAction>() {
-                action.set_enabled(ready);
-            }
+            self.set_action_enabled(name, ready);
         }
         let SelectionBar {
             bar,
@@ -834,12 +946,22 @@ impl Window {
         self.show_card_dialog(&dialog);
     }
 
-    /// Opens a dialog that gives the focus back to the selected card.
+    /// Gives the focus to the open clip, or else to the selected card.
+    fn focus_page(&self) {
+        let on_settings = self.state.borrow().navigation.page == Page::Settings;
+        if self.has_details() {
+            self.focus_details();
+        } else if !on_settings {
+            self.library.focus_selected();
+        }
+    }
+
+    /// Opens a dialog about a clip that gives the focus back after that.
     fn show_card_dialog(self: &Rc<Self>, dialog: &adw::AlertDialog) {
         dialog.connect_closed(clone!(
             #[weak(rename_to = this)]
             self,
-            move |_| this.library.focus_selected()
+            move |_| this.focus_page()
         ));
         self.show_dialog(dialog);
     }
@@ -867,14 +989,26 @@ impl Window {
     }
 
     fn library_event(self: &Rc<Self>, event: Event) {
-        if let Event::Renamed(path, result) = &event {
-            self.renamed(path, result);
+        match &event {
+            Event::Renamed(path, result) => {
+                self.renamed(path, result);
+                let path = path.clone();
+                self.details_event(match result {
+                    Ok(new) => ClipEvent::Renamed(path, new.clone()),
+                    Err(_) => ClipEvent::Kept(path),
+                });
+            }
+            Event::Finished(ClipAction::Delete, path, Err(_)) => {
+                self.details_event(ClipEvent::Kept(path.clone()));
+            }
+            _ => {}
         }
         let work = self.state.borrow_mut().session.handle(event);
         self.follow_library();
         for work in work {
             self.run(work);
         }
+        self.follow_clip();
     }
 
     fn run(self: &Rc<Self>, work: Work) {
@@ -889,18 +1023,21 @@ impl Window {
                     ),
                 );
             }
-            Work::ShowFolder(folder) => {
-                self.state.borrow_mut().settings.set_folder(folder);
-                self.show_settings();
-            }
+            // The settings page reads all settings itself.
+            Work::ShowFolder(_) => {}
             Work::Notify(action, path, result) => {
                 self.finish(Key::Clip(action), Some(&path), result);
             }
             Work::NotifyBatch(action, result) => self.finish(Key::Clip(action), None, result),
-            work => self.in_background(
-                || session::run(work).expect("all other work has a result"),
-                |this, event| this.library_event(event),
-            ),
+            work => {
+                if let Work::Rename(path, _) | Work::Delete(path) = &work {
+                    self.details_event(ClipEvent::Release(path.clone()));
+                }
+                self.in_background(
+                    || session::run(work).expect("all other work has a result"),
+                    |this, event| this.library_event(event),
+                );
+            }
         }
     }
 
@@ -943,7 +1080,8 @@ impl Window {
         let session = &state.session;
         // A single game is still a choice while its clips are the only ones shown.
         let choice = session.games().len() > 1 || session.game().is_some();
-        let shown = state.navigation.page != Page::Settings && session.has_games() && choice;
+        let on_library = state.navigation.page != Page::Settings && state.details.path().is_none();
+        let shown = on_library && session.has_games() && choice;
         drop(state);
         self.library.games().widget().set_visible(shown);
         self.game_bar
@@ -969,7 +1107,8 @@ impl Window {
 
     fn query_status(self: &Rc<Self>) {
         let starts = self.state.borrow().recorder.starts();
-        self.in_background(query_status, move |this, status| {
+        self.in_background(query_recorder, move |this, (status, windows)| {
+            this.state.borrow_mut().source.set_windows(windows);
             this.apply_status(starts, status);
             glib::timeout_add_local_once(
                 STATUS_INTERVAL,
@@ -1003,6 +1142,7 @@ impl Window {
             None => self.finish(Key::Recorder, None, Ok(None)),
         }
         self.show_commands();
+        self.show_settings();
     }
 
     fn start_recorder(self: &Rc<Self>) {
@@ -1026,6 +1166,32 @@ impl Window {
         });
     }
 
+    fn choose_source(self: &Rc<Self>, choice: SourceChoice) {
+        let choice = self.state.borrow_mut().source.pick(choice);
+        self.send_source(choice);
+        self.show_commands();
+    }
+
+    fn send_source(self: &Rc<Self>, choice: Option<SourceChoice>) {
+        let Some(choice) = choice else {
+            return;
+        };
+        self.in_background(
+            || source::send(choice),
+            |this, result| {
+                let mut state = this.state.borrow_mut();
+                let (choice, next) = state.source.sent(result.is_ok());
+                if let Some(choice) = choice {
+                    state.recorder.set_choice(choice);
+                }
+                drop(state);
+                this.finish(Key::Source, None, result.map(|()| None));
+                this.send_source(next);
+                this.show_commands();
+            },
+        );
+    }
+
     fn take_screenshot(self: &Rc<Self>, index: u32) {
         let captures = self.state.borrow().commands.captures.clone();
         // The action can also be called over the session bus, with any number.
@@ -1041,60 +1207,31 @@ impl Window {
         );
     }
 
-    fn toggle_autostart(self: &Rc<Self>, enabled: bool) {
-        let mut state = self.state.borrow_mut();
-        // The switch also reports when `show_settings` sets it.
-        if enabled == state.settings.autostart_on() {
-            return;
-        }
-        let save = state.settings.toggle_autostart(enabled);
-        drop(state);
-        if !save {
-            self.show_settings();
-            return;
-        }
-        self.in_background(
-            move || platform::set_autostart(APP_NAME, enabled),
-            |this, result| {
-                let mut state = this.state.borrow_mut();
-                state.settings.autostart_saved(result.is_ok());
-                drop(state);
-                this.show_settings();
-                let result = result.map_err(|e| format!("Couldn't change startup: {e}"));
-                this.finish(Key::Startup, None, result.map(|()| None));
-            },
-        );
-    }
-
-    fn open_clips_folder(self: &Rc<Self>) {
-        let Some(folder) = self.state.borrow().settings.folder().cloned() else {
-            return;
-        };
-        self.in_background(
-            move || {
-                if !folder.is_dir() {
-                    return Err(format!("{} doesn't exist", folder.display()));
-                }
-                clips::open_with_default_app(&folder).map_err(|e| e.to_string())
-            },
-            |this, result| {
-                let result = result.map_err(|e| format!("Couldn't open the clips folder: {e}"));
-                this.finish(Key::ClipsFolder, None, result.map(|()| None));
-            },
-        );
-    }
-
     fn show_page(&self) {
         let page = self.state.borrow().navigation.page;
+        let details = self.has_details();
+        self.show_back();
+        self.details.commands().set_visible(details);
         self.pages.set_visible_child(match page {
+            _ if details => self.details.widget().upcast_ref(),
             Page::Settings => self.settings.widget().upcast_ref(),
             _ => self.library.widget().upcast_ref::<gtk::Widget>(),
         });
+        self.show_details();
         self.show_selected_row();
         self.show_title();
         self.show_commands();
         self.show_game_filter();
         self.show_selection();
+    }
+
+    fn show_back(&self) {
+        let covers = self.has_details() || self.is_inside_settings();
+        // The setup has its own button.
+        let in_setup = self.state.borrow().settings.setup_step().is_some();
+        self.back.set_visible(covers && !in_setup);
+        // In a narrow window, going back would show the sidebar instead of the page it covers.
+        self.content.set_can_pop(!covers);
     }
 
     fn show_selected_row(&self) {
@@ -1116,9 +1253,19 @@ impl Window {
     }
 
     fn show_title(&self) {
+        if let Some((title, subtitle)) = self.details_title() {
+            self.content.set_title(&title);
+            self.title.set_title(&title);
+            self.title.set_subtitle(&subtitle);
+            return;
+        }
         let page = self.state.borrow().navigation.page;
-        self.content.set_title(page.title());
-        self.title.set_title(page.title());
+        let title = match page {
+            Page::Settings => self.settings_title(),
+            page => page.title(),
+        };
+        self.content.set_title(title);
+        self.title.set_title(title);
         // The search entry is out of sight in a narrow window.
         let query = self.search_entry.text();
         let searched = page != Page::Settings && self.split.is_collapsed() && !query.is_empty();
@@ -1133,6 +1280,8 @@ impl Window {
         let mut state = self.state.borrow_mut();
         let commands = state.commands();
         let before = std::mem::replace(&mut state.commands, commands.clone());
+        let sources = state.sources();
+        let sources_before = std::mem::replace(&mut state.sources, sources.clone());
         drop(state);
 
         // Changing the menu closes it, so an unchanged one stays as it is.
@@ -1145,21 +1294,31 @@ impl Window {
             }
         }
 
+        if let Some(sources) = &sources {
+            if sources_before.is_none_or(|before| before.entries != sources.entries)
+                || self.sources.n_items() == 0
+            {
+                sources.fill(&self.sources);
+            }
+            self.pick_source.set_state(&sources.current.to_variant());
+        }
+
         let narrow = self.split.is_collapsed();
         self.save_clip.set_enabled(commands.save == Some(true));
-        self.header_commands.show(&commands, !narrow);
-        self.bottom_commands.show(&commands, narrow);
+        let sources = sources.as_ref();
+        self.header_commands.show(&commands, sources, !narrow);
+        self.bottom_commands.show(&commands, sources, narrow);
         self.toolbar
             .set_reveal_bottom_bars(narrow && !commands.is_empty());
     }
 
-    fn show_settings(&self) {
-        let state = self.state.borrow();
-        let settings = &state.settings;
-        let (on, known) = (settings.autostart_on(), settings.autostart_known());
-        let (folder, openable) = (settings.folder_text(), settings.folder().is_some());
-        drop(state);
-        self.settings.show(on, known, &folder, openable);
+    fn dismiss(self: &Rc<Self>, key: Key) {
+        if let Key::Settings(action) = key {
+            self.settings_event(SettingsEvent::DismissError(action));
+            return;
+        }
+        self.state.borrow_mut().errors.dismiss(key);
+        self.show_banner(key);
     }
 
     fn show_banner(self: &Rc<Self>, key: Key) {
@@ -1195,13 +1354,22 @@ impl Window {
         banner.connect_button_clicked(clone!(
             #[weak(rename_to = this)]
             self,
-            move |_| {
-                this.state.borrow_mut().errors.dismiss(key);
-                this.show_banner(key);
-            }
+            move |_| this.dismiss(key)
         ));
         banner
     }
+}
+
+/// The recorder's state, and the windows it can record.
+fn query_recorder() -> (RecorderState, Vec<WindowTarget>) {
+    let state = query_status();
+    let windows = match &state {
+        RecorderState::Running(status) if status.capabilities.replay && !capture_picker() => {
+            source::windows()
+        }
+        _ => Vec::new(),
+    };
+    (state, windows)
 }
 
 fn sidebar() -> gtk::ListBox {
@@ -1296,15 +1464,19 @@ fn shortcuts() -> gtk::ShortcutsWindow {
 }
 
 fn about() -> adw::AboutDialog {
-    adw::AboutDialog::builder()
+    let dialog = adw::AboutDialog::builder()
         .application_name(APP_NAME)
+        .application_icon(APP_ID)
         .developer_name("bwmp")
         .version(env!("CARGO_PKG_VERSION"))
         .copyright("© 2026 bwmp")
         .license_type(gtk::License::MitX11)
         .website(REPOSITORY)
         .issue_url(format!("{REPOSITORY}/issues"))
-        .build()
+        .build();
+    let license = include_str!("lucide-license.txt");
+    dialog.add_legal_section("Lucide Icons", None, gtk::License::Custom, Some(license));
+    dialog
 }
 
 #[cfg(test)]

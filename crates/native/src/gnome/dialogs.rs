@@ -7,9 +7,12 @@ use gtk::accessible;
 use gtk::glib::{self, clone};
 use library::batch::Removal;
 
+use crate::shared::leaving::Loss;
+
 const CANCEL: &str = "cancel";
 const RENAME: &str = "rename";
 const DELETE: &str = "delete";
+pub const LEAVE: &str = "leave";
 
 /// Asks for a clip's new name, and stays open until the clip has it.
 pub struct RenameDialog {
@@ -163,8 +166,63 @@ impl RenameDialog {
     }
 }
 
+/// Asks before something is lost. The caller handles the response `LEAVE`.
+pub fn leave(loss: Loss) -> adw::AlertDialog {
+    let dialog = adw::AlertDialog::builder()
+        .default_response(CANCEL)
+        .close_response(CANCEL)
+        .build();
+    dialog.add_responses(&[(CANCEL, ""), (LEAVE, "")]);
+    dialog.set_response_appearance(LEAVE, adw::ResponseAppearance::Destructive);
+    describe_loss(&dialog, loss);
+    dialog
+}
+
+pub fn describe_loss(dialog: &adw::AlertDialog, loss: Loss) {
+    const UPLOAD: &str =
+        "The upload can't be canceled, so the file may still be added to your uploads.";
+    let (heading, body, leave, stay) = match loss {
+        Loss::Marks => (
+            "Discard Changes?",
+            "Your changes aren't saved yet.".into(),
+            "Discard",
+            "Keep Editing",
+        ),
+        Loss::Settings => (
+            "Discard Changes?",
+            "Your changes aren't applied yet.".into(),
+            "Discard",
+            "Keep Editing",
+        ),
+        Loss::Export => (
+            "Stop Sharing?",
+            "The copy to share isn't finished yet.".into(),
+            "Stop Sharing",
+            "Keep Sharing",
+        ),
+        Loss::Upload => ("Leave During Upload?", UPLOAD.to_string(), "Leave", "Stay"),
+        Loss::MarksAndUpload => (
+            "Discard Changes and Leave?",
+            format!("Your changes aren't saved yet. {UPLOAD}"),
+            "Leave",
+            "Stay",
+        ),
+    };
+    dialog.set_heading(Some(heading));
+    dialog.set_body(&body);
+    dialog.set_response_label(LEAVE, leave);
+    dialog.set_response_label(CANCEL, stay);
+}
+
 pub fn delete(title: &str, delete: impl Fn() + 'static) -> adw::AlertDialog {
     confirm_delete(&format!("\"{title}\""), delete)
+}
+
+/// Asks before an upload is moved to the trash of its account.
+pub fn remove_upload(name: &str, remove: impl Fn() + 'static) -> adw::AlertDialog {
+    let dialog = confirm_delete("", remove);
+    dialog.set_heading(Some(&format!("Move \"{name}\" to Trash?")));
+    dialog
 }
 
 /// Asks about several clips, and whether to include the favorites among them.
