@@ -22,15 +22,18 @@ mod capture;
 mod games;
 mod rows;
 mod saving;
+mod setup;
 mod sharing;
 mod system;
 mod voice;
 
 use audio::{Levels, Probe, Test, drop_double_discord};
 use games::{GameAction, GameEdit, GameForm, GameKey, Games, IconSource, QualityText};
+use setup::Setup;
 use sharing::{Request as SharingRequest, Sharing};
 use voice::{PhraseEdit, PhraseText};
 
+pub use setup::{Step, is_first_run};
 pub use sharing::{Removal, SharingEvent};
 
 const CHEVRON_GLYPH: &str = "\u{E76C}";
@@ -376,6 +379,7 @@ pub enum Action {
 struct Buttons {
     sections: [ElementRef<Button>; Section::ALL.len()],
     back: ElementRef<Button>,
+    forward: ElementRef<Button>,
 }
 
 /// What the settings page shows. `Shell` owns it, so leaving the page loses no result.
@@ -413,6 +417,8 @@ pub struct Settings {
     measuring: bool,
     test: Test,
     sharing: Sharing,
+    /// Shown in place of the open section.
+    setup: Option<Setup>,
     /// Raised by each test and when its result is no longer wanted, so older replies are ignored.
     tests: u32,
     checks: Option<Result<Vec<Check>, String>>,
@@ -435,6 +441,11 @@ pub enum Event {
     Show(Section),
     /// Return to the list of sections.
     Close,
+    OpenSetup,
+    SetupAutostart(bool),
+    /// Return to the previous step, or cancel setup on its first one.
+    SetupBack,
+    SetupContinue,
     /// `autostart_reads` when it was asked for, and whether it is on.
     AutostartLoaded(u32, bool),
     Toggle(bool),
@@ -502,6 +513,8 @@ pub enum Work {
     CopyLink(String, String),
     /// Ask before moving it to Trash. `Shell` does this itself.
     AskToRemove(Removal),
+    /// `Shell` does this itself.
+    ShowLibrary,
     Check,
 }
 
@@ -547,6 +560,15 @@ impl Settings {
                 self.leave();
                 self.section = None;
             }
+            Event::OpenSetup => self.open_setup(),
+            Event::SetupAutostart(on) => {
+                let current = self.autostart_on();
+                if let Some(setup) = &mut self.setup {
+                    setup.autostart = Some(on).filter(|on| *on != current);
+                }
+            }
+            Event::SetupBack => return self.back_in_setup(),
+            Event::SetupContinue => return self.continue_setup(),
             Event::AutostartLoaded(read, enabled) => {
                 if read == self.autostart_reads && !self.autostart_changed {
                     self.autostart = Some(enabled);
@@ -646,6 +668,9 @@ impl Settings {
             Event::Discard => {
                 self.drafts.retain(|draft| draft.send);
                 self.problem = None;
+                if let Some(setup) = &mut self.setup {
+                    setup.autostart = None;
+                }
             }
             Event::Saved(result) => return self.saved(result),
             Event::Record(index) => {
@@ -704,6 +729,7 @@ impl Settings {
         self.forget_test();
         self.games.reset_view();
         self.sharing.leave();
+        self.setup = None;
     }
 
     fn find_games(&mut self) -> [Work; 2] {
@@ -876,6 +902,7 @@ impl Settings {
     }
 
     fn change(&mut self, edit: Edit, send: bool) -> Vec<Work> {
+        let send = send && self.setup.is_none();
         let Some(form) = self.form() else {
             return Vec::new();
         };
@@ -890,6 +917,9 @@ impl Settings {
             .take_if(|problem| problem.field == edit.field());
         self.drafts.retain(|draft| !draft.edit.same_setting(&edit));
         self.drafts.push(Draft { edit, send });
+        if self.setup.is_some() {
+            return Vec::new();
+        }
         self.save()
     }
 
@@ -917,13 +947,12 @@ impl Settings {
                 self.errors.remove(&Action::Save);
                 self.forget_test();
                 work.extend(self.check());
+                work.extend(self.setup_saved());
             }
             Err(text) => {
                 let failed = |draft: &Draft| saving.contains(&draft.edit);
-                if saving
-                    .iter()
-                    .any(|edit| Some(edit.section()) == self.section)
-                {
+                let shown = |edit: &Edit| Some(edit.section()) == self.section;
+                if self.setup.is_some() || saving.iter().any(shown) {
                     let failed = self.drafts.iter_mut().filter(|draft| failed(draft));
                     failed.for_each(|draft| draft.send = false);
                     let field = field_for_error(&text);
@@ -963,6 +992,9 @@ impl Settings {
 
     /// Whether changes wait for the user to apply them.
     pub fn has_pending(&self) -> bool {
+        if self.setup.as_ref().is_some_and(|s| s.autostart.is_some()) {
+            return true;
+        }
         let Some(saved) = &self.saved else {
             return false;
         };
@@ -986,8 +1018,11 @@ impl Settings {
         self.recording.is_some()
     }
 
-    /// The button to focus after a section opened or closed.
+    /// The button to focus after a section or a step of setup opened or closed.
     pub fn focus_target(&self) -> &ElementRef<Button> {
+        if self.setup.is_some() {
+            return &self.buttons.forward;
+        }
         let mut buttons = Section::ALL.iter().zip(&self.buttons.sections);
         let opened = buttons.find(|(section, _)| self.section.is_none() && **section == self.last);
         opened.map_or(&self.buttons.back, |(_, button)| button)
@@ -1097,7 +1132,7 @@ pub fn run(work: Work, app: &str, owner: Option<Owner>) -> Event {
         Work::OpenFolder(folder) => Event::FolderOpened(open_folder(&folder)),
         Work::Sharing(request) => Event::Sharing(SharingEvent::Done(sharing::run(request, owner))),
         Work::CopyLink(id, link) => Event::Sharing(sharing::copy_link(id, &link)),
-        Work::AskToRemove(_) => unreachable!("only `Shell` can ask the user"),
+        Work::AskToRemove(_) | Work::ShowLibrary => unreachable!("`Shell` does this itself"),
         Work::Check => Event::Checked(match protocol::send(&Request::Diagnostics) {
             Ok(Response::Diagnostics(checks)) => Ok(checks),
             Ok(Response::Error(e)) => Err(e),
@@ -1120,6 +1155,9 @@ fn open_folder(folder: &Path) -> Result<(), String> {
 
 /// The page's title, or the way back to it from a section.
 pub fn heading(settings: &Settings, context: &ViewContext<Shell>) -> View {
+    if let Some(step) = settings.setup_step() {
+        return setup::heading(step);
+    }
     let Some(section) = settings.section else {
         return title("Settings").into();
     };
@@ -1147,6 +1185,13 @@ pub fn heading(settings: &Settings, context: &ViewContext<Shell>) -> View {
 }
 
 pub fn page(settings: &Settings, recorder: &RecorderState, context: &ViewContext<Shell>) -> View {
+    if let Some(step) = settings.setup_step() {
+        let rows = match settings.form() {
+            Some(form) => setup::rows(step, settings, &form, context),
+            None => vec![unread(settings, context)],
+        };
+        return StackPanel::new().spacing(4.0).children(rows).into();
+    }
     let Some(section) = settings.section else {
         return section_list(settings, context);
     };
@@ -1187,25 +1232,28 @@ pub fn page(settings: &Settings, recorder: &RecorderState, context: &ViewContext
             let end = rows.len() - usize::from(section == Section::Games);
             rows.insert(end, note.into());
         }
-    } else if let Some(e) = &settings.unreadable {
-        rows.push(rows::row(
-            WARNING_GLYPH,
-            "Couldn't read the settings",
-            e,
-            None,
-            Button::new()
-                .content("Try again")
-                .on_click(context.callback(|()| Message::Settings(Event::Reload))),
-        ));
     } else {
-        rows.push(
-            ProgressRing::new()
-                .automation_name("Loading settings")
-                .margin(24.0)
-                .into(),
-        );
+        rows.push(unread(settings, context));
     }
     StackPanel::new().spacing(4.0).children(rows).into()
+}
+
+fn unread(settings: &Settings, context: &ViewContext<Shell>) -> View {
+    let Some(e) = &settings.unreadable else {
+        return ProgressRing::new()
+            .automation_name("Loading settings")
+            .margin(24.0)
+            .into();
+    };
+    rows::row(
+        WARNING_GLYPH,
+        "Couldn't read the settings",
+        e,
+        None,
+        Button::new()
+            .content("Try again")
+            .on_click(context.callback(|()| Message::Settings(Event::Reload))),
+    )
 }
 
 fn section_list(settings: &Settings, context: &ViewContext<Shell>) -> View {
@@ -1241,6 +1289,9 @@ fn section_list(settings: &Settings, context: &ViewContext<Shell>) -> View {
 
 /// Offers to apply or discard the changes that wait for it, and shows why a save failed.
 pub fn bar(settings: &Settings, running: bool, context: &ViewContext<Shell>) -> Option<View> {
+    if let Some(step) = settings.setup_step() {
+        return Some(setup::bar(step, settings, running, context));
+    }
     let pending = settings.has_pending();
     let applying = settings.applying;
     if !pending && !applying && settings.problem.is_none() {

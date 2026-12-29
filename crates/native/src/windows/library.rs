@@ -6,6 +6,7 @@ use library::browse::{self, Direction, Filter, Library as Contents, Row};
 use library::clips::Clip;
 use library::session::{self, Change, ClipAction, Session};
 use library::thumbnail::{Cache, LIMIT};
+use protocol::WindowTarget;
 use windows_reactor::*;
 
 use super::card::{Card, CardAction, CardInput, DETAILS_HEIGHT};
@@ -695,6 +696,10 @@ impl Library {
         self.session
             .config()
             .is_some_and(|config| config.screenshots_only)
+    }
+
+    pub fn games(&self) -> &[WindowTarget] {
+        self.session.config().map_or(&[], |config| &config.games)
     }
 
     /// Reports the grid's size and position until the result is dropped.

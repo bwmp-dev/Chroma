@@ -11,7 +11,7 @@ use library::recorder::{self, Capture, RecorderState, query_status};
 use library::session::{self, ClipAction};
 use library::{platform, thumbnail};
 use media::player::{Player, PlayerEvent};
-use protocol::Mode;
+use protocol::{Mode, SourceChoice, WindowTarget};
 use windows_reactor::*;
 
 use super::annotate::{self, Change, Done, Output, Owner};
@@ -22,8 +22,9 @@ use super::dialogs::{self, Dialog, Loss};
 use super::keys::{self, Command, Focus};
 use super::library::{self as grid, Library};
 use super::mixer::{self, Mix};
-use super::settings::{self, Section, Settings};
+use super::settings::{self, Section, Settings, Step};
 use super::share::{self, Share, Target};
+use super::source::{self, Source};
 
 const STATUS_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -80,6 +81,7 @@ impl Page {
 pub enum Action {
     StartRecorder,
     SaveClip,
+    Source,
     Screenshot,
     /// Saving a part of a clip or a screenshot with marks. The notice is about the new file, if it
     /// was saved.
@@ -132,7 +134,8 @@ impl Notices {
 
 struct Recorder {
     state: RecorderState,
-    /// Raised when the recorder is started, so a status asked for earlier is ignored.
+    /// Raised when the recorder is started or its source changed, so a status asked for earlier is
+    /// ignored.
     starts: u32,
 }
 
@@ -149,6 +152,14 @@ impl Recorder {
     fn starting(&mut self) {
         self.state = RecorderState::Connecting;
         self.starts += 1;
+    }
+
+    /// Ignores a status that was asked for before the choice changed.
+    fn set_choice(&mut self, choice: SourceChoice) {
+        if let RecorderState::Running(status) = &mut self.state {
+            status.choice = choice;
+            self.starts += 1;
+        }
     }
 
     fn last_clip(&self) -> Option<&PathBuf> {
@@ -177,6 +188,7 @@ pub struct Shell {
     /// Raised each time the search box should take the keyboard focus.
     searches: u32,
     recorder: Recorder,
+    source: Source,
     notices: Notices,
     saving_clip: bool,
     library: Library,
@@ -217,12 +229,15 @@ pub enum Message {
     TogglePane,
     PaneOpen(bool),
     QueryStatus,
-    /// The state, and `Recorder::starts` when it was asked for.
-    Status(u32, RecorderState),
+    /// `Recorder::starts` when the state was asked for, the state, and the open windows.
+    Status(u32, RecorderState, Vec<WindowTarget>),
     StartRecorder,
     SaveClip,
     ClipSaved(Result<Option<String>, String>),
     Capture(Capture),
+    HoldSources(bool),
+    PickSource(SourceChoice),
+    SourceSent(Result<(), String>),
     ActionDone(Action, Result<(), String>),
     DismissNotice(Action),
     Key(Command),
@@ -280,13 +295,14 @@ impl Component for Shell {
     type Message = Message;
 
     fn create(_: &(), context: &ComponentContext<Self>) -> Self {
-        context.spawn_background(|_| Message::Status(0, query_status()));
+        context.spawn_background(|_| status(0));
         let mut shell = Self {
             page: Page::Library(Filter::All),
             search: String::new(),
             search_box: ElementRef::new(),
             searches: 0,
             recorder: Recorder::default(),
+            source: Source::default(),
             notices: Notices::default(),
             saving_clip: false,
             library: Library::new(
@@ -312,10 +328,22 @@ impl Component for Shell {
             widen_timer: None,
         };
         shell.update_library(grid::Event::Session(session::Event::Tick), context);
+        // Navigating after the first view would leave the library selected in the pane too.
+        if settings::is_first_run(&protocol::config_path()) {
+            shell.navigate(Page::Settings, context);
+            shell.update_settings(settings::Event::OpenSetup, context);
+        }
         shell
     }
 
     fn update(&mut self, message: Message, context: &ComponentContext<Self>) {
+        let step = self.settings.setup_step();
+        if step.is_some_and(|step| step != Step::Welcome)
+            && matches!(message, Message::Key(Command::Back | Command::Cancel))
+        {
+            self.update_settings(settings::Event::SetupBack, context);
+            return;
+        }
         let editing = self.details.is_editing();
         let unsaved = self.details.has_unsaved_marks();
         if message.asks(editing, self.details.is_sharing(), unsaved) {
@@ -380,9 +408,10 @@ impl Component for Shell {
             Message::PaneOpen(open) => self.pane_open = open && self.narrow,
             Message::QueryStatus => {
                 let starts = self.recorder.starts;
-                context.spawn_background(move |_| Message::Status(starts, query_status()));
+                context.spawn_background(move |_| status(starts));
             }
-            Message::Status(starts, state) => {
+            Message::Status(starts, state, windows) => {
+                self.source.set_windows(windows);
                 if self.recorder.apply(starts, state) {
                     self.update_library(grid::Event::Session(session::Event::Refresh), context);
                 }
@@ -414,6 +443,20 @@ impl Component for Shell {
                     Message::ActionDone(Action::Screenshot, recorder::take_screenshot(capture))
                 });
             }
+            Message::HoldSources(held) => self.source.hold(held),
+            Message::PickSource(choice) => {
+                let choice = self.source.pick(choice);
+                send_source(choice, context);
+            }
+            Message::SourceSent(result) => {
+                let (choice, next) = self.source.sent(result.is_ok());
+                if let Some(choice) = choice {
+                    self.recorder.set_choice(choice);
+                }
+                self.notices
+                    .finish(Action::Source, None, result.map(|()| None));
+                send_source(next, context);
+            }
             Message::ActionDone(action, result) => {
                 self.notices.finish(action, None, result.map(|()| None));
             }
@@ -427,6 +470,8 @@ impl Component for Shell {
                 if self.details.path().is_some() {
                     self.close_details(context);
                     self.return_to_library(context);
+                } else if self.settings.setup_step().is_some() {
+                    self.update_settings(settings::Event::SetupBack, context);
                 } else if self.settings.section().is_some() {
                     self.update_settings(settings::Event::Close, context);
                 }
@@ -566,7 +611,9 @@ impl Component for Shell {
             .height(TITLE_BAR_HEIGHT)
             .title(APP_NAME)
             .is_back_button_visible(
-                self.details.path().is_some() || self.settings.section().is_some(),
+                self.details.path().is_some()
+                    || self.settings.section().is_some()
+                    || self.settings.setup_step().is_some(),
             )
             .on_back_requested(context.callback(|()| Message::Key(Command::Back)))
             .is_pane_toggle_button_visible(narrow)
@@ -702,15 +749,22 @@ impl Shell {
     }
 
     fn update_settings(&mut self, event: settings::Event, context: &ComponentContext<Self>) {
-        let section = self.settings.section();
+        let place = |settings: &Settings| (settings.section(), settings.setup_step());
+        let before = place(&self.settings);
         let work = self.settings.handle(event);
-        if self.settings.section() != section {
+        if place(&self.settings) != before {
             self.focus_timer = Some(context.set_timeout(LAYOUT_TIME, Message::FocusSettings));
         }
         for work in work {
             if let settings::Work::AskToRemove(removal) = work {
                 let dialogs = self.library.dialogs_mut();
                 dialogs.show(Dialog::RemoveUpload(removal));
+                continue;
+            }
+            if work == settings::Work::ShowLibrary {
+                self.navigate(Page::Library(Filter::All), context);
+                let work = self.library.focus_selected();
+                self.run(work, context);
                 continue;
             }
             if work == settings::Work::WaitForLevels {
@@ -1053,11 +1107,15 @@ impl Shell {
                         .content(bar);
                     keyed("bar", bar)
                 });
+                let section = self.settings.section();
                 let content = content.children((
                     header.max_width(SETTINGS_WIDTH),
                     // The key gives each section its own scroll position.
                     Grid::new().grid_row(1).keyed_children([keyed(
-                        self.settings.section().map_or("Settings", Section::title),
+                        match self.settings.setup_step() {
+                            Some(step) => format!("{step:?}"),
+                            None => section.map_or("Settings", Section::title).into(),
+                        },
                         // ScrollViewer misplaces content that has a maximum width of its own.
                         ScrollViewer::new().content(
                             Grid::new().children((Border::new()
@@ -1106,6 +1164,8 @@ impl Shell {
                     ));
                 }
                 if status.capabilities.replay {
+                    let games = self.library.games();
+                    commands.push(self.source.button(&status.choice, games, context));
                     commands.push(
                         Button::new()
                             .style(ButtonStyle::Accent)
@@ -1184,6 +1244,21 @@ impl Shell {
             ));
         }
         bars
+    }
+}
+
+fn status(starts: u32) -> Message {
+    let state = query_status();
+    let windows = match &state {
+        RecorderState::Running(status) if status.capabilities.replay => source::windows(),
+        _ => Vec::new(),
+    };
+    Message::Status(starts, state, windows)
+}
+
+fn send_source(choice: Option<SourceChoice>, context: &ComponentContext<Shell>) {
+    if let Some(choice) = choice {
+        context.spawn_background(move |_| Message::SourceSent(source::send(choice)));
     }
 }
 
@@ -1325,6 +1400,19 @@ mod tests {
         assert!(matches!(recorder.state, RecorderState::Connecting));
         recorder.apply(recorder.starts, RecorderState::NotRunning);
         assert!(matches!(recorder.state, RecorderState::NotRunning));
+    }
+
+    #[test]
+    fn a_status_from_before_the_source_changed_is_ignored() {
+        let auto = || RecorderState::Running(Box::default());
+        let mut recorder = Recorder::default();
+        recorder.apply(0, auto());
+        recorder.set_choice(SourceChoice::Monitor);
+        recorder.apply(0, auto());
+        let RecorderState::Running(status) = &recorder.state else {
+            panic!("the recorder runs");
+        };
+        assert_eq!(status.choice, SourceChoice::Monitor);
     }
 
     #[test]

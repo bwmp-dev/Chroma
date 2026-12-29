@@ -17,6 +17,7 @@ mod windows {
     mod settings;
     mod share;
     pub mod shell;
+    mod source;
     mod surface;
     mod timeline;
 }

@@ -16,6 +16,8 @@ const FOLDER_GLYPH: &str = "\u{E8B7}";
 const SIZE_GLYPH: &str = "\u{EDA2}";
 const AGE_GLYPH: &str = "\u{E787}";
 
+const SETUP_GLYPH: &str = "\u{E90F}";
+
 const SHORTCUT_WIDTH: f64 = 176.0;
 const RECORD_WIDTH: f64 = 104.0;
 
@@ -168,11 +170,11 @@ fn limit_row(
     )
 }
 
-pub fn rows(settings: &Settings, form: &Form, context: &ViewContext<Shell>) -> Vec<View> {
-    let mut rows = vec![row(
+pub fn replay_row(settings: &Settings, form: &Form, context: &ViewContext<Shell>) -> View {
+    row(
         REPLAY_GLYPH,
         Field::ReplayLength.label(),
-        "How many seconds a clip keeps.",
+        "Seconds saved with each clip.",
         settings.problem(Field::ReplayLength),
         number(
             Field::ReplayLength.label(),
@@ -181,12 +183,39 @@ pub fn rows(settings: &Settings, form: &Form, context: &ViewContext<Shell>) -> V
             Edit::ReplayLength,
             context,
         ),
-    )];
-    let saved = settings.saved.as_ref();
+    )
+}
+
+pub fn shortcut_rows<'a>(
+    settings: &'a Settings,
+    form: &'a Form,
+    context: &'a ViewContext<Shell>,
+) -> impl Iterator<Item = View> + 'a {
     // The first one saves a clip, which can't be done without a replay.
     let shortcuts = usize::from(form.screenshots_only)..SHORTCUT_LABELS.len();
-    rows.extend(shortcuts.map(|index| shortcut_row(index, settings, form, context)));
+    shortcuts.map(|index| shortcut_row(index, settings, form, context))
+}
+
+pub fn rows(settings: &Settings, form: &Form, context: &ViewContext<Shell>) -> Vec<View> {
+    let mut rows = vec![replay_row(settings, form, context)];
+    rows.extend(shortcut_rows(settings, form, context));
+    rows.extend(storage_rows(settings, form, context));
     rows.push(row(
+        SETUP_GLYPH,
+        "Setup",
+        "Review recording preferences, shortcuts and storage.",
+        None,
+        Button::new()
+            .content("Open setup")
+            .is_enabled(!settings.has_pending() && settings.saving.is_empty())
+            .on_click(context.callback(|()| Message::Settings(Event::OpenSetup))),
+    ));
+    rows
+}
+
+pub fn storage_rows(settings: &Settings, form: &Form, context: &ViewContext<Shell>) -> Vec<View> {
+    let saved = settings.saved.as_ref();
+    let mut rows = vec![row(
         NOTIFY_GLYPH,
         "Notify when saved",
         platform::NOTIFICATION_DESCRIPTION,
@@ -198,24 +227,30 @@ pub fn rows(settings: &Settings, form: &Form, context: &ViewContext<Shell>) -> V
             true,
             context.callback(|on| Message::Settings(Event::Edit(Edit::Notify(on)))),
         ),
-    ));
+    )];
+    let mut folder_buttons = vec![
+        Button::new()
+            .content("Browse")
+            .automation_name("Browse for the clips folder")
+            .is_enabled(!settings.browsing)
+            .on_click(context.callback(|()| Message::Settings(Event::Browse)))
+            .into(),
+    ];
+    // It opens the saved folder, which may not be the one chosen during setup.
+    if settings.setup.is_none() {
+        folder_buttons.push(
+            Button::new()
+                .content("Open folder")
+                .on_click(context.callback(|()| Message::Settings(Event::OpenFolder)))
+                .into(),
+        );
+    }
     rows.push(row(
         FOLDER_GLYPH,
         Field::ClipsFolder.label(),
         &form.clips_folder.display().to_string(),
         settings.problem(Field::ClipsFolder),
-        beside(vec![
-            Button::new()
-                .content("Browse")
-                .automation_name("Browse for the clips folder")
-                .is_enabled(!settings.browsing)
-                .on_click(context.callback(|()| Message::Settings(Event::Browse)))
-                .into(),
-            Button::new()
-                .content("Open folder")
-                .on_click(context.callback(|()| Message::Settings(Event::OpenFolder)))
-                .into(),
-        ]),
+        beside(folder_buttons),
     ));
     rows.push(limit_row(
         Limit {
