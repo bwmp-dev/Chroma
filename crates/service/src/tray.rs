@@ -1,7 +1,9 @@
 use crate::engine::Engine;
 use crate::util::log;
 use anyhow::Result;
+use image::{DynamicImage, codecs::png::PngDecoder};
 use protocol::{Mode, Screenshot};
+use std::io::Cursor;
 use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 pub struct Tray {
@@ -77,7 +79,8 @@ impl Tray {
 
 fn tray_icon_image() -> Result<Icon> {
     let icon = include_bytes!("../../../assets/chroma-small.png");
-    let pixels = image::load_from_memory(icon)?.into_rgba8();
+    // Naming the decoder keeps the formats other crates enable in `image` out of the recorder.
+    let pixels = DynamicImage::from_decoder(PngDecoder::new(Cursor::new(icon))?)?.into_rgba8();
     let (width, height) = pixels.dimensions();
     Ok(Icon::from_rgba(pixels.into_raw(), width, height)?)
 }

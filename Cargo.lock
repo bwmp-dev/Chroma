@@ -1061,7 +1061,7 @@ dependencies = [
 
 [[package]]
 name = "chroma-native"
-version = "0.1.4"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "arboard",
