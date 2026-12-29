@@ -22,12 +22,16 @@ mod capture;
 mod games;
 mod rows;
 mod saving;
+mod sharing;
 mod system;
 mod voice;
 
 use audio::{Levels, Probe, Test, drop_double_discord};
 use games::{GameAction, GameEdit, GameForm, GameKey, Games, IconSource, QualityText};
+use sharing::{Request as SharingRequest, Sharing};
 use voice::{PhraseEdit, PhraseText};
+
+pub use sharing::{Removal, SharingEvent};
 
 const CHEVRON_GLYPH: &str = "\u{E76C}";
 /// How long `Work::WaitForLevels` lasts.
@@ -43,17 +47,19 @@ pub enum Section {
     Audio,
     Saving,
     Voice,
+    Sharing,
     Startup,
     SystemCheck,
 }
 
 impl Section {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Capture,
         Self::Games,
         Self::Audio,
         Self::Saving,
         Self::Voice,
+        Self::Sharing,
         Self::Startup,
         Self::SystemCheck,
     ];
@@ -65,6 +71,7 @@ impl Section {
             Self::Audio => "Audio",
             Self::Saving => "Saving",
             Self::Voice => "Voice",
+            Self::Sharing => "Sharing",
             Self::Startup => "Startup",
             Self::SystemCheck => "System check",
         }
@@ -77,6 +84,7 @@ impl Section {
             Self::Audio => "Which sounds end up in your clips.",
             Self::Voice => "Save clips hands-free by saying a phrase.",
             Self::Saving => "How much is kept, and how you save it.",
+            Self::Sharing => "Where clips and screenshots are uploaded.",
             Self::Startup => platform::STARTUP_DESCRIPTION,
             Self::SystemCheck => "Make sure recording works on this PC.",
         }
@@ -89,6 +97,7 @@ impl Section {
             Self::Audio => "\u{E767}",
             Self::Saving => "\u{EDA2}",
             Self::Voice => "\u{E720}",
+            Self::Sharing => "\u{E72D}",
             Self::Startup => "\u{E7E8}",
             Self::SystemCheck => "\u{E9D9}",
         }
@@ -359,6 +368,7 @@ pub enum Action {
     OpenFolder,
     /// Saving a change whose page is no longer open.
     Save,
+    Sharing,
 }
 
 /// The buttons that open and close a section.
@@ -402,6 +412,7 @@ pub struct Settings {
     /// Whether the levels are being read or soon will be.
     measuring: bool,
     test: Test,
+    sharing: Sharing,
     /// Raised by each test and when its result is no longer wanted, so older replies are ignored.
     tests: u32,
     checks: Option<Result<Vec<Check>, String>>,
@@ -461,6 +472,7 @@ pub enum Event {
     Browsed(Option<PathBuf>),
     OpenFolder,
     FolderOpened(Result<(), String>),
+    Sharing(SharingEvent),
     Check,
     Checked(Result<Vec<Check>, String>),
     DismissError(Action),
@@ -485,6 +497,11 @@ pub enum Work {
     Save(Vec<Edit>),
     Browse(PathBuf),
     OpenFolder(PathBuf),
+    Sharing(SharingRequest),
+    /// The upload and its link.
+    CopyLink(String, String),
+    /// Ask before moving it to Trash. `Shell` does this itself.
+    AskToRemove(Removal),
     Check,
 }
 
@@ -521,6 +538,7 @@ impl Settings {
                     Section::Games => work.extend(self.find_games()),
                     Section::Audio => work.extend([Work::ListMicrophones, Work::ListWindows]),
                     Section::Voice => work.push(Work::ListMicrophones),
+                    Section::Sharing => work.extend(self.sharing.open()),
                     Section::Saving | Section::Startup | Section::SystemCheck => {}
                 }
                 return work;
@@ -664,6 +682,10 @@ impl Settings {
                 return folder.map(Work::OpenFolder).collect();
             }
             Event::FolderOpened(result) => self.finish(Action::OpenFolder, result),
+            Event::Sharing(event) => {
+                let shown = self.section == Some(Section::Sharing);
+                return self.share(event, shown).into_iter().collect();
+            }
             Event::Check => return self.check(),
             Event::Checked(checks) => {
                 self.checking = false;
@@ -681,6 +703,7 @@ impl Settings {
         self.levels = None;
         self.forget_test();
         self.games.reset_view();
+        self.sharing.leave();
     }
 
     fn find_games(&mut self) -> [Work; 2] {
@@ -927,6 +950,7 @@ impl Settings {
             Action::Startup => format!("Couldn't change startup: {e}"),
             Action::OpenFolder => format!("Couldn't open the clips folder: {e}"),
             Action::Save => format!("Couldn't save the settings: {e}"),
+            Action::Sharing => e,
         };
         self.errors.insert(action, text);
     }
@@ -1071,6 +1095,9 @@ pub fn run(work: Work, app: &str, owner: Option<Owner>) -> Event {
             Event::Browsed(dialog.pick_folder())
         }
         Work::OpenFolder(folder) => Event::FolderOpened(open_folder(&folder)),
+        Work::Sharing(request) => Event::Sharing(SharingEvent::Done(sharing::run(request, owner))),
+        Work::CopyLink(id, link) => Event::Sharing(sharing::copy_link(id, &link)),
+        Work::AskToRemove(_) => unreachable!("only `Shell` can ask the user"),
         Work::Check => Event::Checked(match protocol::send(&Request::Diagnostics) {
             Ok(Response::Diagnostics(checks)) => Ok(checks),
             Ok(Response::Error(e)) => Err(e),
@@ -1129,6 +1156,8 @@ pub fn page(settings: &Settings, recorder: &RecorderState, context: &ViewContext
     }
     if section == Section::SystemCheck {
         rows.extend(system::check_rows(settings, context));
+    } else if section == Section::Sharing {
+        rows.extend(sharing::rows(settings, context));
     } else if let Some(form) = settings.form() {
         match section {
             Section::Capture => rows.extend(capture::rows(settings, &form, context)),
@@ -1149,7 +1178,7 @@ pub fn page(settings: &Settings, recorder: &RecorderState, context: &ViewContext
                 rows.extend(voice::rows(settings, &form, heard, context));
             }
             Section::Startup => rows.push(system::screenshots_only_row(&form, context)),
-            Section::SystemCheck => {}
+            Section::Sharing | Section::SystemCheck => {}
         }
         if matches!(recorder, RecorderState::NotRunning) {
             let note = "The recorder isn't running. Changes to it take effect when it starts.";

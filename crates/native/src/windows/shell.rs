@@ -460,7 +460,17 @@ impl Component for Shell {
                     }
                     _ => None,
                 };
+                let removal = match &event {
+                    grid::Event::Dialog(dialogs::Event::Closed(ContentDialogResult::Primary)) => {
+                        self.library.dialogs().removal().cloned()
+                    }
+                    _ => None,
+                };
                 self.update_library(event, context);
+                if let Some(removal) = removal {
+                    let event = settings::SharingEvent::Remove(removal);
+                    self.update_settings(settings::Event::Sharing(event), context);
+                }
                 if let Some((message, ContentDialogResult::Primary)) = answer {
                     if message.leaves(false) {
                         self.update_details(details::Event::StopSharing, context);
@@ -698,6 +708,11 @@ impl Shell {
             self.focus_timer = Some(context.set_timeout(LAYOUT_TIME, Message::FocusSettings));
         }
         for work in work {
+            if let settings::Work::AskToRemove(removal) = work {
+                let dialogs = self.library.dialogs_mut();
+                dialogs.show(Dialog::RemoveUpload(removal));
+                continue;
+            }
             if work == settings::Work::WaitForLevels {
                 let due = Message::Settings(settings::Event::LevelsDue);
                 self.levels_timer = Some(context.set_timeout(settings::LEVELS_INTERVAL, due));
@@ -819,7 +834,7 @@ impl Shell {
                     let owner = self.owner;
                     context.spawn_background(move |_| {
                         let result = annotate::run(output, picture, &clip, owner);
-                        let result = result.map_err(|e| share::reason(&e));
+                        let result = result.map_err(|e| format!("{e:#}"));
                         Message::Finished(opened, output, clip, result)
                     });
                 }

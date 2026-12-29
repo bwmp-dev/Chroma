@@ -4,6 +4,7 @@ use library::session;
 use windows_reactor::*;
 
 use super::library as grid;
+use super::settings::Removal;
 use super::shell::{Message, Shell};
 
 /// The padding of WinUI's dialogs.
@@ -20,6 +21,8 @@ pub enum Dialog {
         path: PathBuf,
         title: String,
     },
+    /// Asks before moving an upload to Trash. `Shell` acts on the answer.
+    RemoveUpload(Removal),
     /// Asks before leaving a page. `Shell` acts on the answer.
     Leave(Loss),
 }
@@ -72,6 +75,13 @@ impl Dialogs {
 
     pub fn close(&mut self) {
         self.open = false;
+    }
+
+    pub fn removal(&self) -> Option<&Removal> {
+        match &self.shown {
+            Some(Dialog::RemoveUpload(removal)) if self.open => Some(removal),
+            _ => None,
+        }
     }
 
     pub fn handle(&mut self, event: Event) -> Option<session::Event> {
@@ -127,6 +137,11 @@ impl Dialogs {
                 .primary_button_text("Delete")
                 .close_button_text("Cancel")
                 .default_button(ContentDialogButton::Close),
+            Some(Dialog::RemoveUpload(removal)) => dialog
+                .title(format!("Move \"{}\" to Trash?", removal.name))
+                .primary_button_text("Move to Trash")
+                .close_button_text("Cancel")
+                .default_button(ContentDialogButton::Close),
             Some(Dialog::Leave(loss)) => {
                 let (title, text, leave, stay) = match loss {
                     Loss::Marks => (
@@ -150,14 +165,14 @@ impl Dialogs {
                     Loss::Upload => (
                         "Leave during the upload?",
                         "The upload can't be cancelled, so the file may still be added to your \
-                         twink.forsale uploads.",
+                         uploads.",
                         "Leave",
                         "Stay",
                     ),
                     Loss::MarksAndUpload => (
                         "Leave and discard your marks?",
                         "They aren't saved yet. The upload can't be cancelled, so the file may \
-                         still be added to your twink.forsale uploads.",
+                         still be added to your uploads.",
                         "Leave",
                         "Stay",
                     ),

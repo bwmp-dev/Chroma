@@ -190,7 +190,7 @@ impl SettingsSection {
             SettingsSection::Capture => "What gets recorded, and at what quality.",
             SettingsSection::Audio => "Which sounds end up in your clips.",
             SettingsSection::Saving => "How much is kept, and how you save it.",
-            SettingsSection::Sharing => "Share screenshots and clips on twink.forsale.",
+            SettingsSection::Sharing => "Upload screenshots and clips, and copy a link to them.",
             SettingsSection::Voice => "Save clips hands-free by saying a phrase.",
             SettingsSection::Startup => crate::platform::STARTUP_DESCRIPTION,
             SettingsSection::System => "Make sure recording works on this PC.",

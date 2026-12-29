@@ -140,12 +140,17 @@ impl App {
         };
         if destination == Destination::Upload {
             use rfd::{MessageButtons, MessageDialog, MessageDialogResult};
+            let connection = match crate::upload::Account::current() {
+                Ok(account) => account.connection(),
+                Err(e) => return self.uploaded(Err((e, image))),
+            };
             let choice = MessageDialog::new()
                 .set_title(NAME)
                 .set_description(format!(
-                    "Upload the {} × {} capture to twink.forsale and copy the share link?",
+                    "Upload the {} × {} capture to {} and copy the share link?",
                     image.width(),
-                    image.height()
+                    image.height(),
+                    connection.name
                 ))
                 .set_buttons(MessageButtons::OkCancel)
                 .show();

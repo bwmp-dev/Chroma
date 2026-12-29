@@ -57,7 +57,7 @@ enum Exported {
 
 fn share_clip(source: &Path, start: f64, end: f64, audio: Option<u32>) -> anyhow::Result<Exported> {
     let account = chroma_overlay::upload::Account::current()?;
-    let available = account.limits()?.available()?;
+    let available = account.available()?;
     let temp = tempfile::tempdir()?;
     let path = temp.path().join("clip.mp4");
     encode_for_sharing(source, &path, start, end, audio, available, |_| Ok(()))?;
@@ -1150,7 +1150,7 @@ impl ClipDetails {
                                             if photo {
                                                 for (label, upload) in [
                                                     ("Save PNG…", false),
-                                                    ("Upload to twink.forsale", true),
+                                                    ("Upload and copy link", true),
                                                 ] {
                                                     let owner = copy_owner.clone();
                                                     menu = menu.item(
@@ -1175,7 +1175,7 @@ impl ClipDetails {
                                             } else {
                                                 let owner = copy_owner.clone();
                                                 menu = menu.item(
-                                                    PopupMenuItem::new("Upload to twink.forsale")
+                                                    PopupMenuItem::new("Upload and copy link")
                                                         .disabled(!can_export)
                                                         .on_click(move |_, w, cx| {
                                                             let _ = owner.update(cx, |d, cx| {
