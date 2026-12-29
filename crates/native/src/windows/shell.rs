@@ -9,7 +9,7 @@ use std::time::Duration;
 use library::browse::{Direction, Filter};
 use library::recorder::{self, Capture, RecorderState, query_status};
 use library::session::{self, ClipAction};
-use library::{platform, thumbnail};
+use library::{platform, preview, thumbnail};
 use media::player::{Player, PlayerEvent};
 use protocol::{Mode, SourceChoice, WindowTarget};
 use windows_reactor::*;
@@ -19,6 +19,7 @@ use super::card::CardAction;
 use super::closing;
 use super::details::{self, Details, Loaded};
 use super::dialogs::{self, Dialog, Loss};
+use super::hover;
 use super::keys::{self, Command, Focus};
 use super::library::{self as grid, Library};
 use super::mixer::{self, Mix};
@@ -211,6 +212,7 @@ pub struct Shell {
     /// Kept because dropping the timer cancels it.
     status_timer: Option<ComponentTimer>,
     library_timer: Option<ComponentTimer>,
+    preview_timer: Option<ComponentTimer>,
     _config_timer: ComponentTimer,
     focus_timer: Option<ComponentTimer>,
     levels_timer: Option<ComponentTimer>,
@@ -319,6 +321,7 @@ impl Component for Shell {
             pane_open: false,
             status_timer: None,
             library_timer: None,
+            preview_timer: None,
             _config_timer: context.set_timeout(
                 session::CONFIG_TIMEOUT,
                 session_message(session::Event::ConfigLate),
@@ -686,6 +689,7 @@ impl Component for Shell {
 impl Shell {
     fn navigate(&mut self, page: Page, context: &ComponentContext<Self>) {
         self.close_details(context);
+        self.library.stop_preview();
         if self.page != page {
             let event = match page {
                 Page::Settings => settings::Event::Open,
@@ -1024,6 +1028,13 @@ impl Shell {
                     self.notices.0.remove(&Action::Clip(ClipAction::Open));
                     let work = self.details.open(clip);
                     self.run_details(work, context);
+                }
+                grid::Work::WaitToPreview(number) => {
+                    if hover::animations_enabled() {
+                        let rested = Message::Library(grid::Event::Rested(number));
+                        self.preview_timer =
+                            Some(context.set_timeout(preview::HOVER_DELAY, rested));
+                    }
                 }
                 grid::Work::Scroll(offset) => self.library.scroll_to(offset),
             }

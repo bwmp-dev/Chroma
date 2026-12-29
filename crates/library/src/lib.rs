@@ -11,6 +11,7 @@ pub mod meter;
 #[cfg_attr(windows, path = "platform/windows.rs")]
 #[cfg_attr(target_os = "linux", path = "platform/linux.rs")]
 pub mod platform;
+pub mod preview;
 pub mod recorder;
 pub mod session;
 pub mod thumbnail;

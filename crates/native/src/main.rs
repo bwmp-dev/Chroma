@@ -11,6 +11,7 @@ mod windows {
     mod closing;
     mod details;
     mod dialogs;
+    mod hover;
     mod keys;
     mod library;
     mod mixer;

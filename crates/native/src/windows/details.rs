@@ -1126,6 +1126,7 @@ impl Open {
         let image = drawn.or(self.image.as_ref()).cloned();
         let surface = View::component::<Surface>(SurfaceInput {
             image: image.filter(|_| self.problem.is_none()),
+            fill: false,
             name: name.clone(),
         });
         let mut layers = vec![keyed("picture", surface)];

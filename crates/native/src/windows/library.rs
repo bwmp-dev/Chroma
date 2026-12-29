@@ -11,6 +11,7 @@ use windows_reactor::*;
 
 use super::card::{Card, CardAction, CardInput, DETAILS_HEIGHT};
 use super::dialogs::{self, Dialog, Dialogs};
+use super::hover::Hover;
 use super::keys::Command;
 use super::shell::{Message, PAGE_MARGIN, SECONDARY_OPACITY, Shell};
 
@@ -82,6 +83,10 @@ impl Viewport {
 pub enum Event {
     Session(session::Event),
     Viewed(Viewport),
+    /// The pointer was over a card for long enough, with the number from `Work::WaitToPreview`.
+    Rested(u32),
+    /// The grid moved under the pointer.
+    Scrolled,
     ThumbnailLoaded(Clip, Option<EncodedImage>, Option<f64>),
     /// The position chosen in the game filter.
     Game(Option<usize>),
@@ -94,6 +99,8 @@ pub enum Event {
 pub enum Work {
     Session(session::Work),
     LoadThumbnail(Clip),
+    /// Send `Event::Rested` after `preview::HOVER_DELAY`.
+    WaitToPreview(u32),
     /// Show the clip on its own page.
     Open(Clip),
     /// Call `Library::scroll_to`.
@@ -118,6 +125,9 @@ pub struct Library {
     focus: Option<(PathBuf, u32)>,
     focuses: u32,
     dialogs: Dialogs,
+    hover: Hover,
+    /// Whether to report the next move of the grid, however small.
+    hovering: Rc<Cell<bool>>,
     thumbnails: Rc<RefCell<ThumbnailCache>>,
     loading: bool,
 
@@ -146,6 +156,8 @@ impl Library {
             focus: None,
             focuses: 0,
             dialogs: Dialogs::default(),
+            hover: Hover::default(),
+            hovering: Rc::default(),
             thumbnails: Rc::default(),
             loading: false,
             viewport: Viewport::default(),
@@ -211,6 +223,11 @@ impl Library {
                 });
                 work.extend(self.load_thumbnail());
             }
+            Event::Rested(number) => {
+                self.hover.rested(number);
+                self.redraw();
+            }
+            Event::Scrolled => self.stop_preview(),
             Event::ThumbnailLoaded(clip, image, duration) => {
                 self.loading = false;
                 self.thumbnails.borrow_mut().insert(&clip, image, duration);
@@ -310,6 +327,24 @@ impl Library {
                 }
             }
             CardAction::Unfocused(path) => _ = self.focused.take_if(|focused| *focused == path),
+            CardAction::Entered(path) => {
+                let video = matches!(self.find(&path), Some(Some(clip)) if !clip.screenshot());
+                if !video || self.dialogs.is_open() {
+                    self.stop_preview();
+                    return;
+                }
+                let played = self.hover.playing().is_some();
+                work.extend(self.hover.enter(path).map(Work::WaitToPreview));
+                self.hovering.set(true);
+                if played {
+                    self.redraw();
+                }
+            }
+            CardAction::Left(path) => {
+                if self.hover.is_over(&path) {
+                    self.stop_preview();
+                }
+            }
             CardAction::Key(command) if !self.dialogs.is_open() => self.key(command, work),
             CardAction::Key(_) => {}
             CardAction::Open(path) => {
@@ -319,6 +354,7 @@ impl Library {
                     self.restore = Some(self.offset.get());
                     // The grid is shown anew afterwards, even if its size and position are the same.
                     self.reported.set(Viewport::default());
+                    self.stop_preview();
                     self.redraw();
                     work.push(Work::Open(clip));
                 }
@@ -329,6 +365,7 @@ impl Library {
             CardAction::Favorite(path) => self.update(session::Event::Favorite(path), work),
             CardAction::Rename(path) => {
                 if let Some(Some(clip)) = self.find(&path) {
+                    self.stop_preview();
                     self.dialogs.show(Dialog::Rename {
                         path,
                         name: clip.title().into(),
@@ -338,12 +375,22 @@ impl Library {
             }
             CardAction::Delete(path) => {
                 if let Some(Some(clip)) = self.find(&path) {
+                    self.stop_preview();
                     self.dialogs.show(Dialog::Delete {
                         path,
                         title: clip.display_title(),
                     });
                 }
             }
+        }
+    }
+
+    pub fn stop_preview(&mut self) {
+        let played = self.hover.playing().is_some();
+        self.hover.stop();
+        self.hovering.set(false);
+        if played {
+            self.redraw();
         }
     }
 
@@ -569,11 +616,17 @@ impl Library {
             .clone()
             .filter(|path| self.selected.as_ref() == Some(path) && self.focus.is_none());
         let place = focused.as_ref().and_then(|path| self.place(path));
+        let over = self.hover.over().cloned();
+        let under_pointer = over.as_ref().and_then(|path| self.place(path));
         self.rows = rows;
         self.shown = shown;
         let hidden = |path: &PathBuf| !self.shown.iter().any(|clip| clip.path == *path);
         self.focused.take_if(|path| hidden(path));
         self.focus.take_if(|(path, _)| hidden(path));
+        // A card that moves or goes away may never report that the pointer left it.
+        if over.is_some_and(|path| self.place(&path) != under_pointer) {
+            self.stop_preview();
+        }
         // Replacing or moving a card can take the focus from it.
         if let Some(path) = focused
             && self.place(&path) != place
@@ -597,6 +650,8 @@ impl Library {
         let favorites = self.session.favorites().clone();
         let selected = self.selected.clone();
         let focus = self.focus.clone();
+        let playing = self.hover.playing();
+        let playing = playing.map(|(path, number)| (path.clone(), number));
         let on_action = self.on_action.clone();
         let card = move |clip: &Rc<Clip>| {
             let thumbnails = thumbnails.borrow();
@@ -611,6 +666,10 @@ impl Library {
                     .as_ref()
                     .filter(|(path, _)| *path == clip.path)
                     .map(|(_, request)| *request),
+                preview: playing
+                    .as_ref()
+                    .filter(|(path, _)| *path == clip.path)
+                    .map(|(_, number)| *number),
                 on_action: on_action.clone(),
             })
         };
@@ -710,6 +769,7 @@ impl Library {
         let scroll = self.scroll.clone();
         let last = Rc::clone(&self.reported);
         let offset = Rc::clone(&self.offset);
+        let hovering = Rc::clone(&self.hovering);
         move || {
             scroll.observe_view(move |view| {
                 let viewport = Viewport {
@@ -721,7 +781,9 @@ impl Library {
                 if viewport.width <= 0.0 {
                     return;
                 }
-                offset.set(viewport.offset);
+                if offset.replace(viewport.offset) != viewport.offset && hovering.take() {
+                    _ = sender.send(Message::Library(Event::Scrolled));
+                }
                 if viewport.differs(&last.get()) {
                     last.set(viewport);
                     _ = sender.send(Message::Library(Event::Viewed(viewport)));
@@ -971,6 +1033,50 @@ mod tests {
         let cache = library.thumbnails.borrow();
         assert_eq!(cache.count(), LIMIT);
         assert!(cache.get(library.shown.last().unwrap()).is_some());
+    }
+
+    #[test]
+    fn opening_or_scrolling_stops_the_preview() {
+        let clips = || vec![clip("a.mp4", 1), clip("b.png", 2)];
+        let play = |library: &mut Library| {
+            let work = library.handle(Event::Card(CardAction::Entered(path("a.mp4"))));
+            let [Work::WaitToPreview(number)] = work[..] else {
+                panic!("no wait among {work:?}");
+            };
+            assert_eq!(library.hover.playing(), None);
+            library.handle(Event::Rested(number));
+            assert_eq!(library.hover.playing(), Some((&path("a.mp4"), number)));
+        };
+        for stop in [
+            Event::Scrolled,
+            Event::Card(CardAction::Open(path("a.mp4"))),
+            Event::Card(CardAction::Left(path("a.mp4"))),
+            Event::Card(CardAction::Delete(path("a.mp4"))),
+        ] {
+            let mut library = showing(clips());
+            play(&mut library);
+            library.handle(stop);
+            assert_eq!(library.hover.playing(), None);
+        }
+
+        let mut library = showing(clips());
+        play(&mut library);
+        let next = refresh(&mut library);
+        library.handle(scanned(next, vec![clip("b.png", 2)], &[]));
+        assert_eq!(library.hover.playing(), None);
+
+        let mut library = showing(clips());
+        play(&mut library);
+        let next = refresh(&mut library);
+        let moved = vec![clip("new.mp4", 0), clip("a.mp4", 1), clip("b.png", 2)];
+        library.handle(scanned(next, moved, &[]));
+        assert_eq!(library.hover.playing(), None);
+
+        let mut library = showing(clips());
+        play(&mut library);
+        let over = Event::Card(CardAction::Entered(path("b.png")));
+        assert!(library.handle(over).is_empty());
+        assert_eq!(library.hover.playing(), None);
     }
 
     #[test]

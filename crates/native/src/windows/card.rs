@@ -5,14 +5,17 @@ use library::clips::{self, Clip};
 use library::platform;
 use windows_reactor::*;
 
+use super::hover::Preview;
 use super::keys::{self, Command, Focus};
 use super::library::clip_key;
 use super::shell::{CAPTION_SIZE, SECONDARY_OPACITY};
+use super::surface::{Surface, SurfaceInput};
 
 /// The height of a card's stroke, title and details, which are below its thumbnail.
 pub const DETAILS_HEIGHT: f64 = 58.0;
 
 const CORNER_RADIUS: f64 = 4.0;
+const PROGRESS_HEIGHT: f64 = 3.0;
 const VIDEO_GLYPH: &str = "\u{E714}";
 const PHOTO_GLYPH: &str = "\u{E91B}";
 const STAR_GLYPH: &str = "\u{E734}";
@@ -24,6 +27,9 @@ pub enum CardAction {
     /// The card has the keyboard focus.
     Focused(PathBuf),
     Unfocused(PathBuf),
+    /// The pointer is over the card.
+    Entered(PathBuf),
+    Left(PathBuf),
     /// The request with this number, from `CardInput::focus`, failed.
     FocusFailed(u32),
     /// A key was pressed on the focused card, or elsewhere on the page.
@@ -71,6 +77,8 @@ pub struct CardInput {
     pub selected: bool,
     /// Set to a new number each time the card should take the keyboard focus.
     pub focus: Option<u32>,
+    /// Set to a new number each time the card should play its clip.
+    pub preview: Option<u32>,
     pub on_action: Callback<CardAction>,
 }
 
@@ -132,15 +140,44 @@ impl CardInput {
 /// A clip or screenshot in the grid.
 pub struct Card {
     button: ElementRef<Button>,
+    preview: Option<Preview>,
 }
+
+impl Card {
+    fn preview(input: &CardInput, context: &ComponentContext<Self>) -> Option<Preview> {
+        let completion = context.completion();
+        Some(Preview::start(
+            input.preview?,
+            input.clip.path.clone(),
+            input.duration.unwrap_or(0.0),
+            move |number| completion.clone().complete(FrameReady(number)),
+        ))
+    }
+}
+
+/// The number of the preview that has a new frame.
+pub struct FrameReady(u32);
 
 impl Component for Card {
     type Input = CardInput;
-    type Message = ();
+    type Message = FrameReady;
 
-    fn create(_: &CardInput, _: &ComponentContext<Self>) -> Self {
+    fn create(input: &CardInput, context: &ComponentContext<Self>) -> Self {
         Self {
             button: ElementRef::new(),
+            preview: Self::preview(input, context),
+        }
+    }
+
+    fn input_changed(&mut self, input: &CardInput, context: &ComponentContext<Self>) {
+        if self.preview.as_ref().map(|preview| preview.number) != input.preview {
+            self.preview = Self::preview(input, context);
+        }
+    }
+
+    fn update(&mut self, FrameReady(number): FrameReady, _: &ComponentContext<Self>) {
+        if let Some(preview) = &mut self.preview {
+            preview.show(number);
         }
     }
 
@@ -181,6 +218,23 @@ impl Component for Card {
                 .opacity(0.4)
                 .into(),
         };
+        let mut layers = vec![keyed("thumbnail", thumbnail)];
+        let playing = self.preview.as_ref();
+        if let Some((image, progress)) = playing.and_then(|preview| preview.shown.as_ref()) {
+            let surface = View::component::<Surface>(SurfaceInput {
+                image: Some(Rc::clone(image)),
+                fill: true,
+                name: format!("Preview of {}", input.clip.display_title()),
+            });
+            layers.push(keyed("preview", surface));
+            let progress = f64::from(*progress);
+            let line = Grid::new()
+                .height(PROGRESS_HEIGHT)
+                .vertical_alignment(VerticalAlignment::Bottom)
+                .columns([GridLength::Star(progress), GridLength::Star(1.0 - progress)])
+                .children((Border::new().background(ThemeBrush::Accent),));
+            layers.push(keyed("progress", line));
+        }
         let text = StackPanel::new()
             .grid_row(1)
             // Leaves room for the favorite button.
@@ -220,7 +274,7 @@ impl Component for Card {
                                 0.0,
                             ))
                             .background(ThemeBrush::CardBackground)
-                            .content(thumbnail),
+                            .content(Grid::new().keyed_children(layers)),
                         text,
                     )),
             )
@@ -228,6 +282,8 @@ impl Component for Card {
         let select = input.action(CardAction::Select);
         let got_focus = input.action(CardAction::Focused);
         let lost_focus = input.action(CardAction::Unfocused);
+        let entered = input.action(CardAction::Entered);
+        let left = input.action(CardAction::Left);
         let favorite_label = if input.favorite {
             "Remove from favorites"
         } else {
@@ -240,6 +296,8 @@ impl Component for Card {
             .corner_radius(CORNER_RADIUS)
             .on_got_focus(move |_: FocusEventInfo| got_focus())
             .on_lost_focus(move |_: FocusEventInfo| lost_focus())
+            .on_pointer_entered(move |_: PointerEventInfo| entered())
+            .on_pointer_exited(move |_: PointerEventInfo| left())
             .on_pointer_pressed(move |pointer: PointerEventInfo| {
                 if pointer.is_right_button_pressed {
                     select();
@@ -304,6 +362,7 @@ mod tests {
             favorite,
             selected: false,
             focus: None,
+            preview: None,
             on_action: Callback::new(|_| ()),
         }
     }
