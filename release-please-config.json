@@ -6,11 +6,10 @@
   "draft": true,
   "force-tag-creation": true,
   "bump-minor-pre-major": true,
-  "separate-pull-requests": true,
+  "separate-pull-requests": false,
   "bootstrap-sha": "bf039114a9e1541445e1f0a0d74c548cca98fbf3",
   "packages": {
     ".": {
-      "package-name": "chroma",
       "exclude-paths": ["crates/native"],
       "extra-files": [
         {
