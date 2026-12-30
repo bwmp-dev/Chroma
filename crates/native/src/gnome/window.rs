@@ -17,10 +17,12 @@ use media::player::Player;
 use protocol::{SourceChoice, WindowTarget};
 
 use super::card::{
-    DELETE_SELECTION, FAVORITE_SELECTION, MOVE_SELECTION, favorite_label, menu_actions,
+    DELETE_SELECTION, FAVORITE_SELECTION, JOIN_SELECTION, MOVE_SELECTION, favorite_label,
+    menu_actions,
 };
 use super::details::{BACK, DetailsPage};
 use super::dialogs::{self, RenameDialog};
+use super::icons;
 use super::library::{LibraryPage, Select};
 use super::notices::{Errors, Key};
 use super::recorder::{CommandButtons, Commands, Recorder, capture_label};
@@ -178,6 +180,7 @@ struct SelectionBar {
     bar: gtk::ActionBar,
     label: gtk::Label,
     favorite: gtk::Button,
+    join: gtk::Button,
 }
 
 impl SelectionBar {
@@ -215,6 +218,9 @@ impl SelectionBar {
             "Move to Folder…",
             MOVE_SELECTION,
         ));
+        let join = button("", "Join into One Clip", JOIN_SELECTION);
+        join.set_child(Some(&icons::merge()));
+        bar.pack_end(&join);
         bar.pack_end(&favorite);
         bar.pack_end(&button(
             "edit-select-all-symbolic",
@@ -231,6 +237,7 @@ impl SelectionBar {
             bar,
             label,
             favorite,
+            join,
         }
     }
 }
@@ -647,6 +654,10 @@ impl Window {
             this.favorite_selection()
         });
         self.add_action(MOVE_SELECTION, None, |this, _| this.move_selection());
+        self.add_action(JOIN_SELECTION, None, |this, _| {
+            let clips = this.state.borrow().session.selected_clips();
+            this.library_event(Event::Batch(Batch::Join, clips));
+        });
         self.add_action(DELETE_SELECTION, None, |this, _| this.delete_selection());
         for (action, name) in menu_actions() {
             let path = PathBuf::static_variant_type();
@@ -836,7 +847,9 @@ impl Window {
             ClipAction::Copy => self.copy(path),
             ClipAction::Favorite => self.library_event(Event::Favorite(path)),
             ClipAction::Rename | ClipAction::Delete => self.ask(action, path),
-            ClipAction::Move => unreachable!("only the selection is moved"),
+            ClipAction::Move | ClipAction::Join | ClipAction::Drag => {
+                unreachable!("not in the menu of a clip")
+            }
         }
     }
 
@@ -918,8 +931,10 @@ impl Window {
         let session = &state.session;
         let count = session.selection().len();
         let batch = session.batch().map(String::from);
+        let clips = session.selected_clips();
+        let can_join = Batch::can_join(&clips);
         let favorites = matches!(
-            Batch::favorite(&session.selected_clips(), session.favorites()),
+            Batch::favorite(&clips, session.favorites()),
             Batch::Favorite(false)
         );
         let on_library = state.navigation.page.filter().is_some() && state.details.path().is_none();
@@ -928,10 +943,12 @@ impl Window {
         for name in [FAVORITE_SELECTION, MOVE_SELECTION, DELETE_SELECTION] {
             self.set_action_enabled(name, ready);
         }
+        self.set_action_enabled(JOIN_SELECTION, ready && can_join);
         let SelectionBar {
             bar,
             label,
             favorite,
+            join,
         } = &self.selection;
         bar.set_revealed(on_library && (count > 0 || batch.is_some()));
         if count == 0 && batch.is_none() {
@@ -940,6 +957,7 @@ impl Window {
         }
         label.set_label(&batch.unwrap_or_else(|| format!("{count} Selected")));
         let text = favorite_label(favorites && count > 0);
+        join.set_visible(can_join);
         favorite.set_icon_name(if favorites && count > 0 {
             "starred-symbolic"
         } else {

@@ -2,7 +2,7 @@ use std::io;
 use std::path::Path;
 
 use protocol::{
-    AudioDevice, AudioLevel, AudioState, AudioTarget, Config, OpenWindow, RECORD_SHORTCUT_LABEL,
+    AudioDevice, AudioLevel, AudioState, AudioTarget, Config, OPTIONAL_SHORTCUT_LABELS, OpenWindow,
     Request, Response, SAVE_SHORTCUT_LABEL, SHORTCUT_LABELS, VideoCodec,
 };
 
@@ -102,6 +102,13 @@ fn apply_to(file: &Path, send: Send, config: Config) -> Result<(Config, &'static
     }
 }
 
+/// What each of `OPTIONAL_SHORTCUT_LABELS` does.
+pub const OPTIONAL_SHORTCUT_HINTS: [&str; OPTIONAL_SHORTCUT_LABELS.len()] = [
+    "Starts and stops recording to a file. Instant replay keeps working.",
+    "Selects the area you last captured.",
+    "Selects the whole screen the pointer is on.",
+];
+
 /// A settings row that a validation message can be about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Field {
@@ -113,7 +120,8 @@ pub enum Field {
     MicVolume,
     /// Index into `SHORTCUT_LABELS`.
     Shortcut(usize),
-    RecordShortcut,
+    /// Index into `OPTIONAL_SHORTCUT_LABELS`.
+    OptionalShortcut(usize),
     ExtraShortcuts,
     ClipsFolder,
     FolderSizeLimit,
@@ -131,7 +139,7 @@ impl Field {
             Field::Resolution => "Resolution",
             Field::MicVolume => "Mic volume",
             Field::Shortcut(index) => SHORTCUT_LABELS[index],
-            Field::RecordShortcut => RECORD_SHORTCUT_LABEL,
+            Field::OptionalShortcut(index) => OPTIONAL_SHORTCUT_LABELS[index],
             Field::ExtraShortcuts => "More save shortcuts",
             Field::ClipsFolder => "Clips folder",
             Field::FolderSizeLimit => "Limit folder size",
@@ -162,8 +170,11 @@ pub fn field_for_error(message: &str) -> Option<Field> {
         .position(|label| starts(&label.to_lowercase()))
     {
         Field::Shortcut(index)
-    } else if starts(&RECORD_SHORTCUT_LABEL.to_lowercase()) {
-        Field::RecordShortcut
+    } else if let Some(index) = OPTIONAL_SHORTCUT_LABELS
+        .iter()
+        .position(|label| starts(&label.to_lowercase()))
+    {
+        Field::OptionalShortcut(index)
     } else if starts(&SAVE_SHORTCUT_LABEL.to_lowercase()) {
         Field::ExtraShortcuts
     } else if message.contains("hotkey") {
@@ -410,7 +421,7 @@ mod tests {
         );
         assert_eq!(
             field_for_error("Record to file: Alt+F10 is assigned more than once."),
-            Some(Field::RecordShortcut)
+            Some(Field::OptionalShortcut(0))
         );
         for message in [
             "Extra shortcut 2: Hotkey needs a key, such as F10.",

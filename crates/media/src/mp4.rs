@@ -5,6 +5,7 @@
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
@@ -50,13 +51,65 @@ pub enum Media {
 }
 
 #[derive(Clone)]
-pub struct Sample {
+pub struct Sample<D = Bytes> {
     pub duration: u32,
     pub sync: bool,
-    pub data: Bytes,
+    pub data: D,
 }
 
-pub struct Track {
+/// The bytes of a sample, which may still be in another file.
+pub trait SampleData {
+    fn size(&self) -> usize;
+    fn write_to(&self, out: &mut impl Write) -> Result<()>;
+}
+
+impl SampleData for Bytes {
+    fn size(&self) -> usize {
+        self.len()
+    }
+
+    fn write_to(&self, out: &mut impl Write) -> Result<()> {
+        Ok(out.write_all(self)?)
+    }
+}
+
+/// Copied straight from another file, so that long recordings don't have to fit in memory.
+#[derive(Clone)]
+pub enum Stored {
+    File {
+        file: Arc<File>,
+        offset: u64,
+        size: u32,
+    },
+    Memory(Bytes),
+}
+
+impl SampleData for Stored {
+    fn size(&self) -> usize {
+        match self {
+            Self::File { size, .. } => *size as usize,
+            Self::Memory(data) => data.len(),
+        }
+    }
+
+    fn write_to(&self, out: &mut impl Write) -> Result<()> {
+        match self {
+            Self::File { file, offset, size } => {
+                let mut file = file.as_ref();
+                file.seek(SeekFrom::Start(*offset))?;
+                let copied = std::io::copy(&mut file.take(u64::from(*size)), out)
+                    .context("copying sample data")?;
+                if copied != u64::from(*size) {
+                    bail!("the file ends in the middle of a sample");
+                }
+                Ok(())
+            }
+            Self::Memory(data) => data.write_to(out),
+        }
+    }
+}
+
+pub struct Track<D = Bytes> {
     pub media: Media,
     /// Shown by players and editors as the track name.
     pub name: String,
@@ -64,7 +117,7 @@ pub struct Track {
     pub entry: SampleEntry,
     /// Only one audio track should be enabled; the others are alternatives players can switch to.
     pub enabled: bool,
-    pub samples: Vec<Sample>,
+    pub samples: Vec<Sample<D>>,
 }
 
 /// What a track's sample tables hold, without the samples themselves.
@@ -100,7 +153,7 @@ impl SampleTable {
 }
 
 /// Writes under a temporary name and renames, so a clip library never lists a half-written file.
-pub fn write_file(path: &Path, tracks: &[Track]) -> Result<()> {
+pub fn write_file<D: SampleData>(path: &Path, tracks: &[Track<D>]) -> Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
@@ -125,14 +178,14 @@ pub fn write_file(path: &Path, tracks: &[Track]) -> Result<()> {
     result
 }
 
-fn write(file: File, tracks: &[Track]) -> Result<()> {
+fn write<D: SampleData>(file: File, tracks: &[Track<D>]) -> Result<()> {
     if tracks.iter().all(|t| t.samples.is_empty()) {
         bail!("nothing to write");
     }
     let order = interleave(tracks);
     let payload: u64 = order
         .iter()
-        .map(|&(t, s)| tracks[t].samples[s].data.len() as u64)
+        .map(|&(t, s)| tracks[t].samples[s].data.size() as u64)
         .sum();
     let large = payload + 8 > u32::MAX as u64;
     let mdat_header = if large { 16 } else { 8 };
@@ -155,14 +208,14 @@ fn write(file: File, tracks: &[Track]) -> Result<()> {
         out.write_all(b"mdat")?;
     }
     for &(t, s) in &order {
-        out.write_all(&tracks[t].samples[s].data)?;
+        tracks[t].samples[s].data.write_to(&mut out)?;
     }
     out.flush()?;
     Ok(())
 }
 
 /// Sample order in the file: by decode time across tracks, so players read sequentially.
-fn interleave(tracks: &[Track]) -> Vec<(usize, usize)> {
+fn interleave<D>(tracks: &[Track<D>]) -> Vec<(usize, usize)> {
     let mut cursors = vec![(0usize, 0u64); tracks.len()];
     let total: usize = tracks.iter().map(|t| t.samples.len()).sum();
     let mut order = Vec::with_capacity(total);
@@ -179,7 +232,7 @@ fn interleave(tracks: &[Track]) -> Vec<(usize, usize)> {
     order
 }
 
-fn ftyp(tracks: &[Track]) -> Vec<u8> {
+fn ftyp<D>(tracks: &[Track<D>]) -> Vec<u8> {
     let video_brand: &[u8; 4] = match tracks.iter().find_map(|t| match &t.entry {
         SampleEntry::Video(codec) => Some(codec),
         _ => None,
@@ -199,20 +252,24 @@ fn ftyp(tracks: &[Track]) -> Vec<u8> {
     out
 }
 
-fn sample_tables(tracks: &[Track], order: &[(usize, usize)], data_start: u64) -> Vec<SampleTable> {
+fn sample_tables<D: SampleData>(
+    tracks: &[Track<D>],
+    order: &[(usize, usize)],
+    data_start: u64,
+) -> Vec<SampleTable> {
     let mut tables: Vec<SampleTable> = tracks.iter().map(|_| SampleTable::default()).collect();
     let mut position = data_start;
     for &(t, s) in order {
         let sample = &tracks[t].samples[s];
         tables[t].chunks.push((position, 1));
-        tables[t].push(sample.duration, sample.sync, sample.data.len() as u32);
-        position += sample.data.len() as u64;
+        tables[t].push(sample.duration, sample.sync, sample.data.size() as u32);
+        position += sample.data.size() as u64;
     }
     tables
 }
 
 /// `extra` is appended to the box as it is.
-fn moov(tracks: &[Track], tables: &[SampleTable], extra: &[u8]) -> Vec<u8> {
+fn moov<D>(tracks: &[Track<D>], tables: &[SampleTable], extra: &[u8]) -> Vec<u8> {
     let durations: Vec<u64> = tables.iter().map(SampleTable::duration).collect();
     let movie_duration = tracks
         .iter()
@@ -245,9 +302,9 @@ fn moov(tracks: &[Track], tables: &[SampleTable], extra: &[u8]) -> Vec<u8> {
     out
 }
 
-fn trak(
+fn trak<D>(
     out: &mut Vec<u8>,
-    track: &Track,
+    track: &Track<D>,
     id: u32,
     duration: u64,
     movie_duration: u64,
@@ -312,7 +369,7 @@ fn trak(
     });
 }
 
-fn stbl(out: &mut Vec<u8>, track: &Track, table: &SampleTable) {
+fn stbl<D>(out: &mut Vec<u8>, track: &Track<D>, table: &SampleTable) {
     write_box(out, b"stbl", |b| {
         write_full_box(b, b"stsd", 0, 0, |b| {
             put_u32(b, 1);
@@ -363,7 +420,7 @@ fn stbl(out: &mut Vec<u8>, track: &Track, table: &SampleTable) {
     });
 }
 
-fn sample_entry(out: &mut Vec<u8>, track: &Track) {
+fn sample_entry<D>(out: &mut Vec<u8>, track: &Track<D>) {
     match (&track.entry, track.media) {
         (SampleEntry::Raw(entry), _) => out.extend_from_slice(entry),
         (SampleEntry::Video(codec), Media::Video { width, height }) => {
@@ -617,6 +674,8 @@ pub struct SourceTrack {
     pub enabled: bool,
     pub entry: Vec<u8>,
     pub samples: Vec<SourceSample>,
+    /// Frames are shown in another order than they are stored in, which copying doesn't keep.
+    pub reordered: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -639,6 +698,33 @@ impl SourceTrack {
             .get(4..8)
             .map(|c| String::from_utf8_lossy(c).into_owned())
             .unwrap_or_default()
+    }
+}
+
+/// Whether a sample description is for 48 kHz stereo AAC-LC, which is what Chroma records.
+pub fn is_standard_audio(entry: &[u8]) -> bool {
+    const SOUND_FIELDS: usize = 28;
+    let config = entry
+        .get(8 + SOUND_FIELDS..)
+        .filter(|_| entry.get(4..8) == Some(b"mp4a"))
+        .and_then(|boxes| child(boxes, &[b"esds"]))
+        .and_then(|esds| esds.get(4..))
+        .and_then(|es| es_descriptor(es, 0x03))
+        .and_then(|es| es_descriptor(es.get(3..)?, 0x04))
+        .and_then(|decoder| es_descriptor(decoder.get(13..)?, 0x05));
+    config.is_some_and(|config| config.starts_with(&[0x11, 0x90]))
+}
+
+fn es_descriptor(data: &[u8], tag: u8) -> Option<&[u8]> {
+    let mut rest = data.strip_prefix(&[tag])?;
+    let mut length = 0;
+    loop {
+        let (&byte, next) = rest.split_first()?;
+        rest = next;
+        length = length << 7 | usize::from(byte & 0x7f);
+        if byte & 0x80 == 0 {
+            return rest.get(..length);
+        }
     }
 }
 
@@ -836,6 +922,16 @@ fn parse_trak(trak: &[u8]) -> Result<SourceTrack> {
         None => None,
     };
 
+    let reordered = match table(b"ctts") {
+        Some(ctts) => {
+            let offsets = (0..be32(ctts, 4)? as usize)
+                .map(|run| be32(ctts, 12 + 8 * run))
+                .collect::<Result<Vec<_>>>()?;
+            offsets.windows(2).any(|pair| pair[0] != pair[1])
+        }
+        None => false,
+    };
+
     let chunks: Vec<u64> = if let Some(co64) = table(b"co64") {
         (0..be32(co64, 4)? as usize)
             .map(|i| be64(co64, 8 + 8 * i))
@@ -885,6 +981,7 @@ fn parse_trak(trak: &[u8]) -> Result<SourceTrack> {
         enabled,
         entry,
         samples,
+        reordered,
     })
 }
 

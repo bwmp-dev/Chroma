@@ -1,11 +1,13 @@
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 
-use crate::mp4::{self, Media, Sample, SampleEntry, SourceTrack, Track};
+use crate::mp4::{self, Media, Sample, SampleEntry, SourceTrack, Stored, Track};
+use crate::reencode::{self, Format, Part, Partial};
 
 pub struct ClipInfo {
     pub duration: f64,
@@ -157,61 +159,163 @@ fn sample_times(track: &SourceTrack) -> Vec<f64> {
         .collect()
 }
 
-fn video_track(tracks: &[SourceTrack]) -> Result<&SourceTrack> {
+pub(crate) fn video_track(tracks: &[SourceTrack]) -> Result<&SourceTrack> {
     tracks
         .iter()
         .find(|t| matches!(t.media, Media::Video { .. }))
         .context("the file has no video track")
 }
 
-/// Copies `[start, end)` seconds of `source` to `destination` without re-encoding. The cut
-/// starts at the last keyframe at or before `start`; returns where it actually starts.
-pub fn trim(source: &Path, destination: &Path, start: f64, end: f64) -> Result<f64> {
+/// The part of a clip that was saved.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cut {
+    pub start: f64,
+    pub end: f64,
+    /// Why it starts at an earlier keyframe instead of the chosen frame, if it does.
+    pub inexact: Option<String>,
+}
+
+/// Saves `[start, end)` seconds of `source` to `destination`, from the frame shown at `start`. The
+/// video is copied if that frame can be decoded by itself, and otherwise encoded again. If that
+/// isn't possible, the copy starts at the keyframe before it. Reports progress from 0 to 1, and
+/// stops if that fails.
+pub fn trim(
+    source: &Path,
+    destination: &Path,
+    start: f64,
+    end: f64,
+    mut progress: impl FnMut(f32) -> Result<()>,
+) -> Result<Cut> {
     if end <= start {
         bail!("the end must be after the start");
     }
     let mut file = File::open(source).with_context(|| format!("opening {}", source.display()))?;
     let tracks = mp4::read_tracks(&mut file)?;
+    let file = Arc::new(file);
     let video = video_track(&tracks)?;
-
-    let video_times = sample_times(video);
-    let first = video_times
-        .iter()
-        .zip(&video.samples)
-        .rposition(|(&t, s)| s.sync && t <= start)
-        .unwrap_or(0);
-    let cut_start = video_times[first];
-    if cut_start >= end {
+    let times = sample_times(video);
+    let first = times.iter().rposition(|&t| t <= start + 1e-6).unwrap_or(0);
+    let cut = *times.get(first).context("the clip has no frames")?;
+    let end = end.min(video.duration_seconds());
+    if cut >= end {
         bail!("nothing to keep between the chosen start and end");
     }
-
-    let mut output = Vec::with_capacity(tracks.len());
-    for track in &tracks {
-        let mut samples = Vec::new();
-        for (time, source_sample) in sample_times(track).into_iter().zip(&track.samples) {
-            if time < cut_start || time >= end {
-                continue;
-            }
-            let mut data = vec![0; source_sample.size as usize];
-            file.seek(SeekFrom::Start(source_sample.offset))?;
-            file.read_exact(&mut data).context("reading sample data")?;
-            samples.push(Sample {
-                duration: source_sample.duration,
-                sync: source_sample.sync,
-                data: Bytes::from(data),
-            });
+    let save = |picture: Track<Stored>, start: f64| {
+        let mut output = vec![picture];
+        for track in tracks.iter().filter(|t| t.media == Media::Audio) {
+            output.push(stored_range(&file, track, start, end));
         }
-        output.push(Track {
-            media: track.media,
-            name: track.name.clone(),
-            timescale: track.timescale,
-            entry: SampleEntry::Raw(track.entry.clone()),
-            enabled: track.enabled,
-            samples,
+        mp4::write_file(destination, &output)
+    };
+    if video.samples[first].sync && !video.reordered {
+        save(stored_range(&file, video, cut, end), cut)?;
+        return Ok(Cut {
+            start: cut,
+            end,
+            inexact: None,
         });
     }
-    mp4::write_file(destination, &output)?;
-    Ok(cut_start)
+
+    let mut stopped = false;
+    let encoded = encode_parts(
+        &[Part {
+            path: source,
+            start: cut,
+            end,
+        }],
+        &[video],
+        destination,
+        &mut |value| progress(value).inspect_err(|_| stopped = true),
+    );
+    let (inexact, start) = match encoded {
+        Ok((picture, _partial)) => {
+            save(picture, cut)?;
+            (None, cut)
+        }
+        Err(e) if stopped || video.reordered => return Err(e),
+        Err(e) => {
+            let earlier = video.samples[..first]
+                .iter()
+                .rposition(|s| s.sync)
+                .unwrap_or(0);
+            let start = times[earlier];
+            save(stored_range(&file, video, start, end), start)?;
+            (Some(format!("{e:#}")), start)
+        }
+    };
+    Ok(Cut {
+        start,
+        end,
+        inexact,
+    })
+}
+
+/// Encodes parts of clips, whose video tracks are given too, into one track. Its samples are in the
+/// partial file.
+pub(crate) fn encode_parts(
+    parts: &[Part],
+    videos: &[&SourceTrack],
+    destination: &Path,
+    progress: &mut dyn FnMut(f32) -> Result<()>,
+) -> Result<(Track<Stored>, Partial)> {
+    let format = Format::matching(videos)?;
+    let partial = Partial::beside(destination)?;
+    reencode::encode(parts, &format, partial.path(), progress)?;
+    let mut file = File::open(partial.path())?;
+    let tracks = mp4::read_tracks(&mut file)?;
+    let encoded = video_track(&tracks)?;
+    if encoded.reordered || encoded.samples.is_empty() {
+        bail!("the encoder made a video that can't be used");
+    }
+    let mut track = stored_range(&Arc::new(file), encoded, 0.0, f64::INFINITY);
+    track.enabled = true;
+    track.name = videos.first().map(|t| t.name.clone()).unwrap_or_default();
+    let seconds: f64 = parts.iter().map(|part| part.end - part.start).sum();
+    let total = (seconds * f64::from(track.timescale)).round() as u64;
+    if let Some((last, others)) = track.samples.split_last_mut() {
+        let before: u64 = others.iter().map(|s| u64::from(s.duration)).sum();
+        last.duration = total.saturating_sub(before).max(1) as u32;
+    }
+    Ok((track, partial))
+}
+
+/// The samples of a track that belong to `[start, end)` seconds.
+pub(crate) fn stored_range(
+    file: &Arc<File>,
+    track: &SourceTrack,
+    start: f64,
+    end: f64,
+) -> Track<Stored> {
+    let scale = f64::from(track.timescale);
+    let samples = sample_times(track)
+        .into_iter()
+        .zip(&track.samples)
+        .filter(|(time, sample)| {
+            // Audio can't be cut inside a sample, so each goes to the side most of it is on.
+            let half = match track.media {
+                Media::Audio => f64::from(sample.duration) / scale / 2.0,
+                Media::Video { .. } => 1e-6,
+            };
+            *time >= start - half && *time < end - half
+        })
+        .map(|(_, sample)| Sample {
+            duration: sample.duration,
+            sync: sample.sync,
+            data: Stored::File {
+                file: Arc::clone(file),
+                offset: sample.offset,
+                size: sample.size,
+            },
+        })
+        .collect();
+    Track {
+        media: track.media,
+        name: track.name.clone(),
+        timescale: track.timescale,
+        entry: SampleEntry::Raw(track.entry.clone()),
+        enabled: track.enabled,
+        samples,
+    }
 }
 
 #[cfg(test)]
@@ -269,8 +373,10 @@ mod tests {
         ];
         mp4::write_file(&source, &tracks).unwrap();
 
-        let cut = trim(&source, &trimmed, 1.5, 3.0).unwrap();
-        assert_eq!(cut, 1.0);
+        // These samples can't be decoded, so the cut can only be at a keyframe.
+        let cut = trim(&source, &trimmed, 1.5, 3.0, |_| Ok(())).unwrap();
+        assert_eq!((cut.start, cut.end), (1.0, 3.0));
+        assert!(cut.inexact.is_some());
         let info = probe(&trimmed).unwrap();
         assert!((info.duration - 2.0).abs() < 1e-9);
         assert_eq!(info.audio_tracks, vec!["Desktop audio".to_string()]);
@@ -286,7 +392,11 @@ mod tests {
             .unwrap();
         file.read_exact(&mut first).unwrap();
         assert_eq!(first, [10; 4]);
-        assert!(trim(&source, &trimmed, 3.0, 2.0).is_err());
+        assert!(trim(&source, &trimmed, 3.0, 2.0, |_| Ok(())).is_err());
+        let cut = trim(&source, &trimmed, 2.05, 9.0, |_| Ok(())).unwrap();
+        assert_eq!((cut.start, cut.end, cut.inexact), (2.0, 4.0, None));
+        let left: Vec<_> = fs::read_dir(&dir).unwrap().collect();
+        assert_eq!(left.len(), 2);
 
         // Muting the mic, then the game too, then bringing both back.
         tracks.push(Track {

@@ -17,16 +17,23 @@ pub enum Target {
     /// A copy no larger than this many megabytes.
     Discord(u64),
     Upload,
+    Gif,
 }
 
 impl Target {
-    pub const ALL: [Self; 3] = [Self::Discord(10), Self::Discord(50), Self::Upload];
+    pub const ALL: [Self; 4] = [
+        Self::Discord(10),
+        Self::Discord(50),
+        Self::Gif,
+        Self::Upload,
+    ];
     pub const SCREENSHOT: [Self; 1] = [Self::Upload];
 
     pub fn label(self) -> String {
         match self {
             Self::Discord(megabytes) => format!("Discord · {megabytes} MB"),
             Self::Upload => "Upload and copy link".into(),
+            Self::Gif => "GIF".into(),
         }
     }
 }
@@ -79,6 +86,7 @@ impl Target {
         match self {
             Self::Discord(_) => format!("Couldn't make a copy for Discord: {error}"),
             Self::Upload => format!("Couldn't upload the clip: {error}"),
+            Self::Gif => format!("Couldn't make a GIF: {error}"),
         }
     }
 }
@@ -129,6 +137,14 @@ impl Share {
             Target::Upload => Account::current()
                 .and_then(|account| self.upload(&account, progress))
                 .map(|link| copy_link("clip", &link)),
+            Target::Gif => self.gif(progress).map(|(gif, bytes)| {
+                let name = gif.file_name().unwrap_or_default().display();
+                let saved = format!("Saved {name} ({:.1} MB)", bytes as f64 / 1_000_000.0);
+                match clipboard::copy_file(&gif) {
+                    Ok(()) => format!("{saved} and copied it."),
+                    Err(e) => format!("{saved}, but couldn't copy it: {e}"),
+                }
+            }),
         };
         shared.map_err(|e| format!("{e:#}"))
     }
@@ -167,6 +183,13 @@ impl Share {
         self.stop.check()?;
         let copy = save_next_to(&file, &self.path, &format!("{megabytes}MB"))?;
         Ok((copy, bytes))
+    }
+
+    fn gif(&self, progress: impl FnMut(Progress)) -> Result<(PathBuf, u64)> {
+        let gif = clips::gif_path(&self.path);
+        let progress = self.encoding(progress);
+        let bytes = media::gif::export(&self.source(), &gif, 0.0, self.duration, progress)?;
+        Ok((gif, bytes))
     }
 
     fn upload(&self, host: &impl Host, mut progress: impl FnMut(Progress)) -> Result<String> {
@@ -306,6 +329,18 @@ mod tests {
                 .is_err()
         );
         assert!(!partial.exists());
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg and Windows Media Foundation"]
+    fn a_gif_is_saved_next_to_its_clip_unless_it_is_stopped() {
+        let folder = tempfile::tempdir().unwrap();
+        let share = clip(folder.path(), 2);
+        let (gif, bytes) = share.gif(|_| ()).unwrap();
+        assert_eq!(gif, folder.path().join("clip.gif"));
+        assert_eq!(fs::metadata(gif).unwrap().len(), bytes);
+        assert!(share.gif(|_| share.stop.stop()).is_err());
+        assert_eq!(names(folder.path()), ["clip.gif", "clip.mp4"]);
     }
 
     #[test]

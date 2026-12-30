@@ -9,7 +9,8 @@ pub const DEFAULT_AGE_LIMIT: u32 = 30;
 pub enum ShortcutKey {
     /// Index into `SHORTCUT_LABELS`.
     Main(usize),
-    Record,
+    /// Index into `OPTIONAL_SHORTCUT_LABELS`.
+    Optional(usize),
     Extra(usize),
 }
 
@@ -17,7 +18,7 @@ impl ShortcutKey {
     pub fn field(self) -> Field {
         match self {
             Self::Main(index) => Field::Shortcut(index),
-            Self::Record => Field::RecordShortcut,
+            Self::Optional(index) => Field::OptionalShortcut(index),
             Self::Extra(_) => Field::ExtraShortcuts,
         }
     }

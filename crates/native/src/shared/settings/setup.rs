@@ -106,10 +106,11 @@ impl Settings {
             }
             Step::Shortcuts => {
                 let keys = form.shortcuts.each_ref().map(|text| text.trim());
-                let (record, extra) = self.saved.as_ref().map_or((None, &[][..]), |config| {
-                    (config.record_hotkey.as_deref(), &config.save_shortcuts[..])
-                });
-                if let Err(text) = protocol::validate_shortcuts(keys, record, extra) {
+                let (optional, extra) =
+                    self.saved.as_ref().map_or_else(Default::default, |config| {
+                        (config.optional_hotkeys(), &config.save_shortcuts[..])
+                    });
+                if let Err(text) = protocol::validate_shortcuts(keys, optional, extra) {
                     let field = field_for_error(&text);
                     self.problem = Some(Problem { field, text });
                     return Vec::new();

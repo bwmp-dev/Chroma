@@ -261,8 +261,8 @@ pub enum Message {
     Key(Command),
     Library(grid::Event),
     Details(details::Event),
-    /// The page and the clip it was asked on, and the new clip with its length in seconds.
-    Trimmed(u32, PathBuf, Result<(PathBuf, f64), String>),
+    /// The page and the clip it was asked on, and the new clip with what to tell the user.
+    Trimmed(u32, PathBuf, Result<(PathBuf, String), String>),
     /// The clip whose mix was copied, and what to tell the user.
     MixCopied(PathBuf, Result<String, String>),
     Shared(u32, Share, Result<String, String>),
@@ -995,8 +995,13 @@ impl Shell {
                 }
                 details::Work::Trim(opened, path, mix, range) => {
                     self.outputs += 1;
+                    let completion = context.completion();
                     context.spawn_background(move |_| {
-                        let result = details::save_copy(&path, mix.as_ref(), range);
+                        let result = details::save_copy(&path, mix.as_ref(), range, |percent| {
+                            _ = completion.clone().complete_with(move || {
+                                Message::Details(details::Event::Trimming(opened, percent))
+                            });
+                        });
                         Message::Trimmed(opened, path, result)
                     });
                 }
@@ -1099,6 +1104,15 @@ impl Shell {
                             image.map(EncodedImage::new),
                             loaded.duration,
                         ))
+                    });
+                }
+                grid::Work::Drag(files) => {
+                    // Windows takes over the mouse until the drop, and handles the window's
+                    // messages meanwhile. Here nothing of the window is in use.
+                    _ = context.run_window(move |_| {
+                        let dragged = platform::drag_files(&files)
+                            .map_err(|e| ClipAction::Drag.failure(&e.to_string()));
+                        Message::ActionDone(Action::Clip(ClipAction::Drag), dragged)
                     });
                 }
                 grid::Work::ChooseFolder => {

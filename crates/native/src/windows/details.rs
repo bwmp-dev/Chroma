@@ -401,13 +401,12 @@ impl Open {
                 Button::new()
                     .style(ButtonStyle::Accent)
                     .content(if edit.saving {
-                        "Saving…"
+                        format!("Saving… {}%", edit.saved)
                     } else {
-                        "Save copy"
+                        "Save copy".into()
                     })
                     .is_enabled(self.can_save())
-                    .on_click(context.callback(|()| Message::Details(Event::SaveCopy)))
-                    .tooltip("The copy may start slightly before the chosen time"),
+                    .on_click(context.callback(|()| Message::Details(Event::SaveCopy))),
             ));
         edit_row(Focus::Trim, times, buttons, context)
     }
@@ -459,6 +458,7 @@ impl Sharing {
             (Progress::Uploading, _) => "Uploading…",
             (_, Target::Discord(_)) => "Making a copy for Discord…",
             (_, Target::Upload) => "Preparing the upload…",
+            (_, Target::Gif) => "Making a GIF…",
         };
         let bar = ProgressBar::new()
             .grid_column(1)

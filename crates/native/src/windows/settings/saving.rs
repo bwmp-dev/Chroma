@@ -1,8 +1,8 @@
 use std::rc::Rc;
 
-use library::config::Field;
+use library::config::{Field, OPTIONAL_SHORTCUT_HINTS};
 use library::platform;
-use protocol::{SAVE_SHORTCUT_LABEL, SHORTCUT_LABELS};
+use protocol::{OPTIONAL_SHORTCUT_LABELS, SAVE_SHORTCUT_LABEL, SHORTCUT_LABELS};
 use windows_reactor::*;
 
 use super::super::shell::{Message, Shell};
@@ -131,7 +131,7 @@ fn shortcut_row(
     let typed =
         TextBox::new()
             .automation_name(label)
-            .placeholder_text(if key == ShortcutKey::Record {
+            .placeholder_text(if matches!(key, ShortcutKey::Optional(_)) {
                 "Not set"
             } else {
                 ""
@@ -307,23 +307,44 @@ pub fn shortcut_rows<'a>(
     })
 }
 
+/// `index` is the one in `OPTIONAL_SHORTCUT_LABELS`.
+fn optional_shortcut_row(
+    index: usize,
+    icon: &str,
+    settings: &Settings,
+    form: &Form,
+    context: &ViewContext<Shell>,
+) -> View {
+    shortcut_row(
+        ShortcutKey::Optional(index),
+        icon,
+        OPTIONAL_SHORTCUT_HINTS[index],
+        &form.optional_shortcuts[index],
+        move |text| Edit::OptionalShortcut(index, text),
+        settings,
+        context,
+    )
+}
+
 pub fn rows(settings: &Settings, form: &Form, context: &ViewContext<Shell>) -> Vec<View> {
     let mut rows = vec![replay_row(settings, form, context)];
     let mut shortcuts = shortcut_rows(settings, form, context);
     if !form.screenshots_only {
         rows.extend(shortcuts.next());
         rows.extend(extra_rows(settings, form, context));
-        rows.push(shortcut_row(
-            ShortcutKey::Record,
+        rows.push(optional_shortcut_row(
+            0,
             RECORD_GLYPH,
-            "Starts and stops recording to a file. Instant replay keeps working.",
-            &form.record_shortcut,
-            Edit::RecordShortcut,
             settings,
+            form,
             context,
         ));
     }
     rows.extend(shortcuts);
+    rows.extend(
+        (1..OPTIONAL_SHORTCUT_LABELS.len())
+            .map(|index| optional_shortcut_row(index, KEYBOARD_GLYPH, settings, form, context)),
+    );
     rows.extend(storage_rows(settings, form, context));
     rows.push(row(
         SETUP_GLYPH,

@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -15,6 +16,8 @@ use super::surface::{Surface, SurfaceInput};
 /// The height of a card's stroke, title and details, which are below its thumbnail.
 pub const DETAILS_HEIGHT: f64 = 58.0;
 
+/// How far the pointer moves before it drags a card.
+const DRAG_DISTANCE: f64 = 6.0;
 const CORNER_RADIUS: f64 = 4.0;
 const PROGRESS_HEIGHT: f64 = 3.0;
 const VIDEO_GLYPH: &str = "\u{E714}";
@@ -34,6 +37,8 @@ pub enum CardAction {
     /// The clip's menu opens.
     Menu(PathBuf),
     Selection(SelectionAction),
+    /// The pointer pulls the card away to drop its file somewhere.
+    Drag(PathBuf),
     /// The card has the keyboard focus.
     Focused(PathBuf),
     /// Clicking the card gave it the keyboard focus. The click itself follows.
@@ -66,6 +71,7 @@ pub enum SelectionAction {
     Favorite,
     /// Asks for a folder to move them to.
     Move,
+    Join,
     Delete,
 }
 
@@ -96,24 +102,28 @@ fn menu_action(key: &str, clip: &Clip) -> Option<CardAction> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SelectionMenu {
     pub favorite: &'static str,
+    pub can_join: bool,
     /// Whether nothing else is being done to several clips.
     pub is_enabled: bool,
 }
 
 impl SelectionMenu {
-    pub fn items(self) -> [(&'static str, SelectionAction); 3] {
-        [
-            ("Move to…", SelectionAction::Move),
+    pub fn items(self) -> Vec<(&'static str, SelectionAction)> {
+        let join = ("Join into one clip", SelectionAction::Join);
+        let mut items = vec![("Move to…", SelectionAction::Move)];
+        items.extend(self.can_join.then_some(join));
+        items.extend([
             (self.favorite, SelectionAction::Favorite),
             ("Delete", SelectionAction::Delete),
-        ]
+        ]);
+        items
     }
 
     fn view(self, on_action: Callback<CardAction>) -> Menu {
         // Apart from the keys of a single clip's menu.
         let key = |label| format!("selected {label}");
         Menu::new(
-            self.items().map(|(label, _)| {
+            self.items().into_iter().map(|(label, _)| {
                 if self.is_enabled {
                     MenuItem::item(key(label), label)
                 } else {
@@ -227,6 +237,8 @@ pub struct Card {
     button: ElementRef<Button>,
     /// Whether the pointer is over it.
     hovered: bool,
+    /// Where the pointer was first seen with its button held, until the card is dragged.
+    pressed: Rc<Cell<Option<(f64, f64)>>>,
     preview: Option<Preview>,
 }
 
@@ -256,6 +268,7 @@ impl Component for Card {
         Self {
             button: ElementRef::new(),
             hovered: false,
+            pressed: Rc::default(),
             preview: Self::preview(input, context),
         }
     }
@@ -427,6 +440,22 @@ impl Component for Card {
         let lost_focus = input.action(CardAction::Unfocused);
         let entered = input.action(CardAction::Entered);
         let left = input.action(CardAction::Left);
+        let drag = input.action(CardAction::Drag);
+        let press = Rc::clone(&self.pressed);
+        let moved = move |pointer: PointerEventInfo| {
+            if !pointer.is_left_button_pressed {
+                press.set(None);
+                return;
+            }
+            let (x, y) = press.get().unwrap_or((pointer.window_x, pointer.window_y));
+            press.set(Some((x, y)));
+            let distance = (pointer.window_x - x).hypot(pointer.window_y - y);
+            if (DRAG_DISTANCE..f64::INFINITY).contains(&distance) {
+                // Never again until the button is released.
+                press.set(Some((f64::INFINITY, y)));
+                drag();
+            }
+        };
         let hovered = context.callback(CardMessage::Hovered);
         let unhovered = hovered.clone();
         let favorite_label = if input.favorite {
@@ -451,6 +480,7 @@ impl Component for Card {
                 hovered.call(true);
                 entered();
             })
+            .on_pointer_moved(moved)
             .on_pointer_exited(move |_: PointerEventInfo| {
                 unhovered.call(false);
                 left();

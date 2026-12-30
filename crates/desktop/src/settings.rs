@@ -20,7 +20,7 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 use protocol::{
-    AudioDevice, Check, Config, HeardPhrase, Quality, RECORD_SHORTCUT_LABEL, Request, Response,
+    AudioDevice, Check, Config, HeardPhrase, OPTIONAL_SHORTCUT_LABELS, Quality, Request, Response,
     SAVE_SHORTCUT_LABEL, SaveShortcut, VideoCodec, VoicePhrase, WindowTarget,
 };
 
@@ -47,7 +47,7 @@ use gpui_component::slider::{SliderEvent, SliderState};
 use protocol::{AudioLevels, AudioTarget};
 use setup::Step;
 mod library;
-use ::library::config::{self, Choice, Field, field_for_error};
+use ::library::config::{self, Choice, Field, OPTIONAL_SHORTCUT_HINTS, field_for_error};
 use ::library::{game_list, meter};
 use library::{GameRow, Library};
 
@@ -159,7 +159,8 @@ struct SaveShortcutRow {
 enum HotkeyField {
     /// One of [`SHORTCUT_LABELS`].
     Main(usize),
-    Record,
+    /// One of [`OPTIONAL_SHORTCUT_LABELS`].
+    Optional(usize),
     Extra(usize),
 }
 
@@ -295,8 +296,9 @@ pub struct SettingsPanel {
     cleanup_days: Entity<InputState>,
     recording_hotkey: Option<HotkeyField>,
     hotkey_focus: [FocusHandle; 4],
-    record_hotkey: Entity<InputState>,
-    record_focus: FocusHandle,
+    /// In the order of `OPTIONAL_SHORTCUT_LABELS`.
+    optional_hotkeys: [Entity<InputState>; 3],
+    optional_focus: [FocusHandle; 3],
     save_shortcuts: Vec<SaveShortcutRow>,
     mic_level: f32,
     voice_level: f32,
@@ -475,8 +477,10 @@ impl SettingsPanel {
             cleanup_days: input(window, cx),
             recording_hotkey: None,
             hotkey_focus: std::array::from_fn(|_| cx.focus_handle()),
-            record_hotkey: cx.new(|cx| InputState::new(window, cx).placeholder("Not set")),
-            record_focus: cx.focus_handle(),
+            optional_hotkeys: std::array::from_fn(|_| {
+                cx.new(|cx| InputState::new(window, cx).placeholder("Not set"))
+            }),
+            optional_focus: std::array::from_fn(|_| cx.focus_handle()),
             save_shortcuts: Vec::new(),
             mic_level: 0.0,
             voice_level: 0.0,
@@ -644,7 +648,7 @@ impl SettingsPanel {
                 self.invalid = Some((
                     match field {
                         HotkeyField::Main(index) => SHORTCUT_LABELS[index],
-                        HotkeyField::Record => RECORD_SHORTCUT_LABEL,
+                        HotkeyField::Optional(index) => OPTIONAL_SHORTCUT_LABELS[index],
                         HotkeyField::Extra(_) => Field::ExtraShortcuts.label(),
                     },
                     format!("{} can't be used in a hotkey.", stroke.key).into(),
@@ -659,7 +663,9 @@ impl SettingsPanel {
     fn hotkey_field(&self, field: HotkeyField) -> Option<(&Entity<InputState>, &FocusHandle)> {
         Some(match field {
             HotkeyField::Main(index) => (&self.hotkeys[index], &self.hotkey_focus[index]),
-            HotkeyField::Record => (&self.record_hotkey, &self.record_focus),
+            HotkeyField::Optional(index) => {
+                (&self.optional_hotkeys[index], &self.optional_focus[index])
+            }
             HotkeyField::Extra(index) => {
                 let row = self.save_shortcuts.get(index)?;
                 (&row.hotkey, &row.focus)
@@ -918,12 +924,9 @@ impl SettingsPanel {
         {
             set(input, key.clone(), window, cx);
         }
-        set(
-            &self.record_hotkey,
-            config.record_hotkey.clone().unwrap_or_default(),
-            window,
-            cx,
-        );
+        for (input, key) in self.optional_hotkeys.iter().zip(config.optional_hotkeys()) {
+            set(input, key.unwrap_or_default().into(), window, cx);
+        }
         self.save_shortcuts.clear();
         for shortcut in &config.save_shortcuts {
             self.add_save_shortcut(shortcut, window, cx);
@@ -995,9 +998,11 @@ impl SettingsPanel {
         cx.notify();
     }
 
-    fn read_record_hotkey(&self, cx: &App) -> Option<String> {
-        let text = self.record_hotkey.read(cx).value().trim().to_string();
-        (!text.is_empty()).then_some(text)
+    fn read_optional_hotkeys(&self, cx: &App) -> [Option<String>; 3] {
+        self.optional_hotkeys.each_ref().map(|input| {
+            let text = input.read(cx).value().trim().to_string();
+            (!text.is_empty()).then_some(text)
+        })
     }
 
     fn read_save_shortcuts(&self, cx: &App) -> Result<Vec<SaveShortcut>, String> {
@@ -1077,6 +1082,8 @@ impl SettingsPanel {
             voice_phrases.push(VoicePhrase { phrase, seconds });
         }
 
+        let [record_hotkey, last_region_hotkey, full_screen_hotkey] =
+            self.read_optional_hotkeys(cx);
         let config = Config {
             screenshots_only: self.screenshots_only,
             replay_seconds: number(&self.replay_seconds, "Replay length")?,
@@ -1099,7 +1106,9 @@ impl SettingsPanel {
             separate_audio_tracks: self.separate_audio_tracks,
             hotkey: text(&self.hotkeys[0]),
             save_shortcuts: self.read_save_shortcuts(cx)?,
-            record_hotkey: self.read_record_hotkey(cx),
+            record_hotkey,
+            last_region_hotkey,
+            full_screen_hotkey,
             screenshot_hotkeys: std::array::from_fn(|i| text(&self.hotkeys[i + 1])),
             voice_clip: self.voice_clip,
             voice_phrases,
@@ -1149,7 +1158,7 @@ impl SettingsPanel {
                     Some(Field::Bitrate) => Some(&self.bitrate_kbps),
                     Some(Field::ReplayLength) => Some(&self.replay_seconds),
                     Some(Field::Shortcut(index)) => Some(&self.hotkeys[index]),
-                    Some(Field::RecordShortcut) => Some(&self.record_hotkey),
+                    Some(Field::OptionalShortcut(index)) => Some(&self.optional_hotkeys[index]),
                     Some(Field::ClipsFolder) => Some(&self.clips_dir),
                     Some(Field::FolderSizeLimit) => Some(&self.cleanup_gb),
                     Some(Field::AgeLimit) => Some(&self.cleanup_days),
@@ -1238,7 +1247,8 @@ fn section_for_error(message: &str) -> Option<SettingsSection> {
         "age limit",
     ]) || SHORTCUT_LABELS
         .iter()
-        .chain([&RECORD_SHORTCUT_LABEL, &SAVE_SHORTCUT_LABEL])
+        .chain(&OPTIONAL_SHORTCUT_LABELS)
+        .chain([&SAVE_SHORTCUT_LABEL])
         .any(|label| message.starts_with(&label.to_lowercase()))
     {
         Some(SettingsSection::Saving)
@@ -1478,6 +1488,24 @@ impl SettingsPanel {
             .collect()
     }
 
+    /// `index` is the one in `OPTIONAL_SHORTCUT_LABELS`.
+    fn optional_shortcut_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let field = HotkeyField::Optional(index);
+        let hint = if self.recording_hotkey == Some(field) {
+            RECORDING_KEYS_HINT
+        } else {
+            OPTIONAL_SHORTCUT_HINTS[index]
+        };
+        let label = OPTIONAL_SHORTCUT_LABELS[index];
+        self.row(
+            label,
+            Some(hint.into()),
+            self.hotkey_input(field, label, cx),
+            cx,
+        )
+        .into_any_element()
+    }
+
     /// A shortcut's text field with a button that records the keys pressed next.
     fn hotkey_input(
         &self,
@@ -1489,8 +1517,10 @@ impl SettingsPanel {
         let loading = self.base.is_none();
         let id = match field {
             HotkeyField::Main(index) => index,
-            HotkeyField::Record => SHORTCUT_LABELS.len(),
-            HotkeyField::Extra(index) => SHORTCUT_LABELS.len() + 1 + index,
+            HotkeyField::Optional(index) => SHORTCUT_LABELS.len() + index,
+            HotkeyField::Extra(index) => {
+                SHORTCUT_LABELS.len() + OPTIONAL_SHORTCUT_LABELS.len() + index
+            }
         };
         h_flex()
             .id(("hotkey-capture", id))
@@ -1620,21 +1650,13 @@ impl SettingsPanel {
         ];
         rows.extend(self.shortcut_rows(cx));
         if !self.screenshots_only {
-            let hint = if self.recording_hotkey == Some(HotkeyField::Record) {
-                RECORDING_KEYS_HINT
-            } else {
-                "Starts and stops recording to a file. Instant replay keeps working."
-            };
             rows.insert(2, self.save_shortcut_rows(cx).into_any_element());
-            rows.insert(
-                3,
-                self.row(
-                    RECORD_SHORTCUT_LABEL,
-                    Some(hint.into()),
-                    self.hotkey_input(HotkeyField::Record, RECORD_SHORTCUT_LABEL, cx),
-                    cx,
-                )
-                .into_any_element(),
+            rows.insert(3, self.optional_shortcut_row(0, cx));
+        }
+        if !crate::platform::capture_picker() {
+            rows.extend(
+                (1..OPTIONAL_SHORTCUT_LABELS.len())
+                    .map(|index| self.optional_shortcut_row(index, cx)),
             );
         }
         rows.extend(self.storage_rows(compact, cx));

@@ -88,7 +88,9 @@ impl SettingsPanel {
                 let valid = self.read_save_shortcuts(cx).and_then(|extra| {
                     protocol::validate_shortcuts(
                         keys.each_ref().map(|k| k.trim()),
-                        self.read_record_hotkey(cx).as_deref(),
+                        self.read_optional_hotkeys(cx)
+                            .each_ref()
+                            .map(Option::as_deref),
                         &extra,
                     )
                 });

@@ -105,8 +105,8 @@ pub enum Edit {
     Game(GameEdit),
     ReplayLength(String),
     Shortcut(usize, String),
-    /// Empty if there is none.
-    RecordShortcut(String),
+    /// Index into `OPTIONAL_SHORTCUT_LABELS` and its keys, empty if there are none.
+    OptionalShortcut(usize, String),
     ExtraShortcuts(Vec<ShortcutText>),
     Notify(bool),
     Sound(bool),
@@ -159,10 +159,7 @@ impl Edit {
             Self::Shortcut(index, text) => {
                 config.screenshot_hotkeys[index - 1] = text.trim().into();
             }
-            Self::RecordShortcut(text) => {
-                config.record_hotkey =
-                    Some(text.trim().to_string()).filter(|text| !text.is_empty());
-            }
+            Self::OptionalShortcut(index, text) => config.set_optional_hotkey(*index, text),
             Self::ExtraShortcuts(texts) => config.save_shortcuts = saving::parse(texts)?,
             Self::Notify(on) => config.notify_on_save = *on,
             Self::Sound(on) => config.sound_on_save = *on,
@@ -205,7 +202,7 @@ impl Edit {
             Self::Game(edit) => edit.put(&mut form.games),
             Self::ReplayLength(text) => form.replay_length = text,
             Self::Shortcut(index, text) => form.shortcuts[index] = text,
-            Self::RecordShortcut(text) => form.record_shortcut = text,
+            Self::OptionalShortcut(index, text) => form.optional_shortcuts[index] = text,
             Self::ExtraShortcuts(texts) => form.extra_shortcuts = texts,
             Self::Notify(on) => form.notify = on,
             Self::Sound(on) => form.sound = on,
@@ -237,7 +234,8 @@ impl Edit {
 
     fn same_setting(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Shortcut(a, _), Self::Shortcut(b, _)) => a == b,
+            (Self::Shortcut(a, _), Self::Shortcut(b, _))
+            | (Self::OptionalShortcut(a, _), Self::OptionalShortcut(b, _)) => a == b,
             (Self::Game(a), Self::Game(b)) => a.same_setting(b),
             _ => discriminant(self) == discriminant(other),
         }
@@ -253,7 +251,7 @@ impl Edit {
             Self::AutoDetect(_) | Self::Game(_) => Section::Games,
             Self::ReplayLength(_)
             | Self::Shortcut(..)
-            | Self::RecordShortcut(_)
+            | Self::OptionalShortcut(..)
             | Self::ExtraShortcuts(_)
             | Self::Notify(_)
             | Self::Sound(_)
@@ -283,7 +281,7 @@ impl Edit {
             Self::Game(_) => Field::Games,
             Self::ReplayLength(_) => Field::ReplayLength,
             Self::Shortcut(index, _) => Field::Shortcut(*index),
-            Self::RecordShortcut(_) => Field::RecordShortcut,
+            Self::OptionalShortcut(index, _) => Field::OptionalShortcut(*index),
             Self::ExtraShortcuts(_) => Field::ExtraShortcuts,
             Self::ClipsFolder(_) => Field::ClipsFolder,
             Self::SizeLimit(_) => Field::FolderSizeLimit,
@@ -307,7 +305,7 @@ pub struct Form {
     games: GameForm,
     pub replay_length: String,
     pub shortcuts: [String; 4],
-    pub record_shortcut: String,
+    pub optional_shortcuts: [String; 3],
     pub extra_shortcuts: Vec<ShortcutText>,
     pub notify: bool,
     pub sound: bool,
@@ -343,7 +341,9 @@ impl From<&Config> for Form {
             games: config.into(),
             replay_length: config.replay_seconds.to_string(),
             shortcuts: [config.hotkey.clone(), region, controls, active],
-            record_shortcut: config.record_hotkey.clone().unwrap_or_default(),
+            optional_shortcuts: config
+                .optional_hotkeys()
+                .map(|keys| keys.unwrap_or_default().into()),
             extra_shortcuts: config.save_shortcuts.iter().map(Into::into).collect(),
             notify: config.notify_on_save,
             sound: config.sound_on_save,
@@ -718,7 +718,9 @@ impl Settings {
                 if let Some(text) = text {
                     return match key {
                         ShortcutKey::Main(index) => self.change(Edit::Shortcut(index, text), true),
-                        ShortcutKey::Record => self.change(Edit::RecordShortcut(text), true),
+                        ShortcutKey::Optional(index) => {
+                            self.change(Edit::OptionalShortcut(index, text), true)
+                        }
                         ShortcutKey::Extra(index) => {
                             self.change_extra(ExtraEdit::Hotkey(index, text))
                         }
@@ -1270,9 +1272,9 @@ mod tests {
         let work = settings.handle(Event::Recorded(Some("F8".into())));
         assert_eq!(saves(work), [[Edit::Shortcut(1, "F8".into())]]);
         settings.handle(saved(&settings));
-        settings.handle(Event::Record(ShortcutKey::Record));
+        settings.handle(Event::Record(ShortcutKey::Optional(0)));
         let work = settings.handle(Event::Recorded(Some("F7".into())));
-        assert_eq!(saves(work), [[Edit::RecordShortcut("F7".into())]]);
+        assert_eq!(saves(work), [[Edit::OptionalShortcut(0, "F7".into())]]);
         settings.handle(saved(&settings));
 
         settings.handle(Event::Browse);
@@ -1770,7 +1772,9 @@ mod tests {
             Edit::ReplayLength("90".into()),
             Edit::Shortcut(0, "F1".into()),
             Edit::Shortcut(3, "F2".into()),
-            Edit::RecordShortcut("F3".into()),
+            Edit::OptionalShortcut(0, "F3".into()),
+            Edit::OptionalShortcut(1, "F5".into()),
+            Edit::OptionalShortcut(2, "F6".into()),
             Edit::ExtraShortcuts(vec![ShortcutText {
                 hotkey: "F4".into(),
                 seconds: "20".into(),

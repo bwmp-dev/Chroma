@@ -62,6 +62,8 @@ pub enum ClipAction {
     Delete,
     Favorite,
     Move,
+    Join,
+    Drag,
 }
 
 impl ClipAction {
@@ -74,6 +76,8 @@ impl ClipAction {
             Self::Delete => "Couldn't delete the capture",
             Self::Favorite => "Couldn't update favorites",
             Self::Move => "Couldn't move the clip",
+            Self::Join => "Couldn't join the clips",
+            Self::Drag => "Couldn't drag the clip",
         };
         format!("{failure}: {e}")
     }
@@ -339,6 +343,7 @@ impl Session {
                 match report.batch {
                     Batch::Favorite(favorite) => self.favorites_saved(&report.done, favorite),
                     Batch::Delete { .. } | Batch::Move(_) => self.remove(&report.done),
+                    Batch::Join => {}
                 }
                 work.extend(self.refresh());
             }

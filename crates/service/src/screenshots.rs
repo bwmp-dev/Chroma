@@ -80,7 +80,13 @@ impl Screenshots for Desktop {
             return &[];
         }
         if self.raw {
-            &[Mode::Region, Mode::Controls, Mode::Active]
+            &[
+                Mode::Region,
+                Mode::Controls,
+                Mode::Active,
+                Mode::LastRegion,
+                Mode::FullScreen,
+            ]
         } else {
             &[Mode::Region]
         }
@@ -100,13 +106,12 @@ impl Screenshots for Desktop {
 
     fn start(&self, shot: Screenshot) -> Result<()> {
         let mut command = Command::new(&self.overlay);
-        command.arg(match shot.mode {
-            Mode::Region => "region",
-            Mode::Controls => "controls",
-            Mode::Active => "active",
-        });
+        command.arg(shot.mode.name());
         if shot.save {
             command.arg("--save");
+        }
+        if shot.delay_seconds > 0 {
+            command.args(["--delay", &shot.delay_seconds.to_string()]);
         }
         let closed = self.closed.clone();
         launch(command, move || closed())
@@ -114,10 +119,8 @@ impl Screenshots for Desktop {
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-pub fn take(service: &chroma_core::Service, mode: Mode, save: bool) {
-    if let protocol::Response::Error(reason) =
-        service.handle(protocol::Request::Screenshot(Screenshot { mode, save }))
-    {
+pub fn take(service: &chroma_core::Service, shot: Screenshot) {
+    if let protocol::Response::Error(reason) = service.handle(protocol::Request::Screenshot(shot)) {
         crate::util::log(&format!("screenshot: {reason}"));
     }
 }
@@ -156,12 +159,7 @@ mod tests {
             std::fs::write(path, b"picture").unwrap();
         }
         cleanup::register(&kept).unwrap();
-        desktop
-            .start(Screenshot {
-                mode: Mode::Active,
-                save: false,
-            })
-            .unwrap();
+        desktop.start(Mode::Active.into()).unwrap();
         let started = Instant::now();
         while kept.exists() && started.elapsed() < Duration::from_secs(20) {
             std::thread::sleep(Duration::from_millis(20));

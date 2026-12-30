@@ -167,4 +167,8 @@ impl FrameReader {
     pub fn rewind(&mut self) -> Result<()> {
         self.decoder.seek(0.0)
     }
+
+    pub fn seek(&mut self, seconds: f64) -> Result<()> {
+        self.decoder.seek(seconds)
+    }
 }

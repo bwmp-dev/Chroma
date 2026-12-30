@@ -391,12 +391,15 @@ mod tests {
         assert!(saved == current.render()());
         assert!(saved != screenshot());
         assert_eq!(saved.dimensions(), (120, 270));
+        let start = |name| {
+            let index = TOOLS.iter().position(|(tool, ..)| *tool == name);
+            40 + 200 * index.unwrap() as u32
+        };
         assert_eq!(
             saved,
-            imageops::crop_imm(&whole, 2040, 100, 120, 270).to_image()
+            imageops::crop_imm(&whole, start(Tool::Crop), 100, 120, 270).to_image()
         );
-        let redact = TOOLS.iter().position(|(tool, ..)| *tool == Tool::Redact);
-        let redacted = 40 + 200 * redact.unwrap() as u32 + 60;
+        let redacted = start(Tool::Redact) + 60;
         assert_eq!(whole.get_pixel(redacted, 200).0, [0, 0, 0, 255]);
     }
 

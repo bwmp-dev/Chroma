@@ -578,10 +578,7 @@ mod tests {
             Response::Error(_)
         ));
         assert!(matches!(
-            service.handle(Request::Screenshot(Screenshot {
-                mode: Mode::Region,
-                save: false,
-            })),
+            service.handle(Request::Screenshot(Mode::Region.into())),
             Response::ScreenshotStarted
         ));
         let state = engine.state.lock().unwrap();

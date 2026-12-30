@@ -7,8 +7,9 @@ use std::thread;
 
 use chroma_overlay::annotate::Editor;
 use library::clips::{self, Clip};
-use library::editing::{MIN_TRIM, Sources, filmstrip_times, mix, saved_audio_names, set_edge};
-use library::recorder::saved_label;
+use library::editing::{
+    MIN_TRIM, Sources, filmstrip_times, mix, saved_audio_names, set_edge, trim,
+};
 use library::session::ClipAction;
 use library::thumbnail;
 use media::frame::frame_at;
@@ -98,6 +99,8 @@ pub enum Event {
     /// Use what was typed.
     EnterTime,
     SaveCopy,
+    /// How much of the copy is saved, in percent.
+    Trimming(u32, u32),
     /// Whether the copy was saved.
     Trimmed(u32, bool),
     Mark(Change),
@@ -180,6 +183,8 @@ pub struct Edit {
     /// What is being typed as the start (or else the end), until it is entered.
     typed: Option<(bool, String)>,
     pub saving: bool,
+    /// How much of the copy is saved, in percent.
+    pub saved: u32,
 }
 
 /// The page of one clip or screenshot.
@@ -421,6 +426,7 @@ impl Details {
                 let path = open.clip.path.clone();
                 let edit = open.edit.as_mut().expect("something to save");
                 edit.saving = true;
+                edit.saved = 0;
                 vec![Work::Trim(
                     self.opened,
                     path,
@@ -429,6 +435,14 @@ impl Details {
                 )]
             }
             Event::SaveCopy => Vec::new(),
+            Event::Trimming(opened, percent) => {
+                if opened == self.opened
+                    && let Some(edit) = &mut open.edit
+                {
+                    edit.saved = percent;
+                }
+                Vec::new()
+            }
             Event::Trimmed(opened, saved) => {
                 if opened == self.opened {
                     if saved {
@@ -690,6 +704,7 @@ impl Open {
             range: (0.0, self.duration()),
             typed: None,
             saving: false,
+            saved: 0,
         });
         self.load_strip(id).into_iter().collect()
     }
@@ -965,29 +980,27 @@ pub fn decode_strip(path: &Path, seconds: f64) -> Loaded {
     Loaded::Strip(png.and_then(image::thumbnail))
 }
 
-/// Saves a part of a clip, or of its mix, next to it. Returns the new file and its length in
-/// seconds.
+/// Saves a part of a clip, or of its mix, next to it. Passes on how much is saved in percent, and
+/// returns the new file and what to tell the user.
 pub fn save_copy(
     path: &Path,
     mix: Option<&Mix>,
-    (start, end): (f64, f64),
-) -> Result<(PathBuf, f64), String> {
+    range: (f64, f64),
+    progress: impl FnMut(u32),
+) -> Result<(PathBuf, String), String> {
     let copy = clips::sibling_path(path, "trim");
     let source = mix.map_or_else(|| path.into(), Mix::path);
-    let from = media::trim::trim(&source, &copy, start, end).map_err(text)?;
-    Ok((copy, end - from))
+    let saved = trim(&source, &copy, range, progress).map_err(text)?;
+    Ok((copy, saved))
 }
 
 /// The file that saving a copy was about, and what to tell the user.
 pub fn describe_copy(
     clip: PathBuf,
-    result: Result<(PathBuf, f64), String>,
+    result: Result<(PathBuf, String), String>,
 ) -> (PathBuf, Result<String, String>) {
     match result {
-        Ok((copy, seconds)) => {
-            let label = format!("{} ({seconds:.1} s)", saved_label(&copy));
-            (copy, Ok(label))
-        }
+        Ok((copy, saved)) => (copy, Ok(saved)),
         Err(e) => (clip, Err(format!("Couldn't save the copy: {e}"))),
     }
 }
@@ -1483,6 +1496,10 @@ pub mod tests {
         details.handle(Event::Timeline(TimelineChange::Start(1.0)));
         assert_eq!(range(&details), Some((10.0, 20.0)));
 
+        let saved = |details: &Details| details.open.as_ref()?.edit.as_ref().map(|e| e.saved);
+        details.handle(Event::Trimming(details.opened, 40));
+        details.handle(Event::Trimming(details.opened - 1, 80));
+        assert_eq!(saved(&details), Some(40));
         details.handle(Event::Trimmed(details.opened - 1, true));
         assert!(range(&details).is_some());
         details.handle(Event::Trimmed(details.opened, false));

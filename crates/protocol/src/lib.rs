@@ -69,6 +69,10 @@ pub struct Config {
     pub save_shortcuts: Vec<SaveShortcut>,
     /// Starts and stops recording to a file.
     pub record_hotkey: Option<String>,
+    /// Captures the area of the last screenshot again.
+    pub last_region_hotkey: Option<String>,
+    /// Captures the monitor under the pointer.
+    pub full_screen_hotkey: Option<String>,
     /// Region, window/control and active window, in SCREENSHOT_MODES order.
     pub screenshot_hotkeys: [String; 3],
     /// Save a clip when one of `voice_phrases` is heard.
@@ -166,14 +170,16 @@ pub const SHORTCUT_LABELS: [&str; 4] = [
     "Active window",
 ];
 
-pub const RECORD_SHORTCUT_LABEL: &str = "Record to file";
+/// The shortcuts that aren't set until the user picks their keys.
+pub const OPTIONAL_SHORTCUT_LABELS: [&str; 3] = ["Record to file", "Last region", "Full screen"];
 /// Extra save shortcuts are named after this and their position, counted from one.
 pub const SAVE_SHORTCUT_LABEL: &str = "Extra shortcut";
 
-/// Checks every shortcut together; `keys` starts with the ones named by [`SHORTCUT_LABELS`].
+/// Checks every shortcut together. `keys` are named by [`SHORTCUT_LABELS`] and `optional` by
+/// [`OPTIONAL_SHORTCUT_LABELS`].
 pub fn validate_shortcuts(
     keys: [&str; 4],
-    record: Option<&str>,
+    optional: [Option<&str>; 3],
     extra: &[SaveShortcut],
 ) -> Result<(), String> {
     let mut assigned = std::collections::HashMap::new();
@@ -181,7 +187,12 @@ pub fn validate_shortcuts(
         .into_iter()
         .map(String::from)
         .zip(keys)
-        .chain(record.map(|key| (RECORD_SHORTCUT_LABEL.into(), key)))
+        .chain(
+            OPTIONAL_SHORTCUT_LABELS
+                .into_iter()
+                .zip(optional)
+                .filter_map(|(label, key)| Some((label.into(), key?))),
+        )
         .chain(
             (1..)
                 .map(|number| format!("{SAVE_SHORTCUT_LABEL} {number}"))
@@ -309,6 +320,8 @@ impl Default for Config {
             hotkey: "Alt+F10".into(),
             save_shortcuts: Vec::new(),
             record_hotkey: None,
+            last_region_hotkey: None,
+            full_screen_hotkey: None,
             screenshot_hotkeys: ["PrintScreen", "Ctrl+PrintScreen", "Alt+PrintScreen"]
                 .map(String::from),
             voice_clip: false,
@@ -457,7 +470,7 @@ impl Config {
         let [region, controls, active] = &self.screenshot_hotkeys;
         validate_shortcuts(
             [&self.hotkey, region, controls, active],
-            self.record_hotkey.as_deref(),
+            self.optional_hotkeys(),
             &self.save_shortcuts,
         )?;
         for (number, shortcut) in (1..).zip(&self.save_shortcuts) {
@@ -510,9 +523,41 @@ impl Config {
     pub fn hotkeys(&self) -> impl Iterator<Item = &str> {
         std::iter::once(&self.hotkey)
             .chain(&self.screenshot_hotkeys)
-            .chain(&self.record_hotkey)
             .chain(self.save_shortcuts.iter().map(|shortcut| &shortcut.hotkey))
             .map(String::as_str)
+            .chain(self.optional_hotkeys().into_iter().flatten())
+    }
+
+    /// In the order of [`OPTIONAL_SHORTCUT_LABELS`].
+    pub fn optional_hotkeys(&self) -> [Option<&str>; 3] {
+        [
+            &self.record_hotkey,
+            &self.last_region_hotkey,
+            &self.full_screen_hotkey,
+        ]
+        .map(|key| key.as_deref())
+    }
+
+    /// Sets the one named by `OPTIONAL_SHORTCUT_LABELS[index]`, or removes it if `keys` is empty.
+    pub fn set_optional_hotkey(&mut self, index: usize, keys: &str) {
+        let hotkey = match index {
+            0 => &mut self.record_hotkey,
+            1 => &mut self.last_region_hotkey,
+            _ => &mut self.full_screen_hotkey,
+        };
+        *hotkey = Some(keys.trim().to_string()).filter(|keys| !keys.is_empty());
+    }
+
+    pub fn screenshot_shortcuts(&self) -> impl Iterator<Item = (Mode, &str)> {
+        SCREENSHOT_MODES
+            .into_iter()
+            .zip(self.screenshot_hotkeys.iter().map(String::as_str))
+            .chain(
+                [Mode::LastRegion, Mode::FullScreen]
+                    .into_iter()
+                    .zip([&self.last_region_hotkey, &self.full_screen_hotkey])
+                    .filter_map(|(mode, key)| Some((mode, key.as_deref()?))),
+            )
     }
 
     /// The listed game with this executable, matched case-insensitively.
@@ -907,6 +952,8 @@ impl Config {
             hotkey: self.hotkey.clone(),
             save_shortcuts: self.save_shortcuts.clone(),
             record_hotkey: self.record_hotkey.clone(),
+            last_region_hotkey: self.last_region_hotkey.clone(),
+            full_screen_hotkey: self.full_screen_hotkey.clone(),
             screenshot_hotkeys: self.screenshot_hotkeys.clone(),
             clips_dir: self.clips_dir.clone(),
             voice_clip: self.voice_clip,
@@ -1263,6 +1310,33 @@ mod tests {
     }
 
     #[test]
+    fn optional_shortcuts_are_set_and_checked_by_their_label() {
+        let mut config = Config::default();
+        for (index, label) in OPTIONAL_SHORTCUT_LABELS.into_iter().enumerate() {
+            config.set_optional_hotkey(index, " F7 ");
+            assert_eq!(config.optional_hotkeys()[index], Some("F7"));
+            config.validate().unwrap();
+            config.set_optional_hotkey(index, "Alt+F10");
+            assert!(config.validate().unwrap_err().starts_with(label));
+            config.set_optional_hotkey(index, " ");
+            assert_eq!(config.optional_hotkeys(), [None; 3]);
+        }
+    }
+
+    #[test]
+    fn only_chosen_screenshot_shortcuts_are_registered() {
+        let mut config = Config::default();
+        assert_eq!(config.screenshot_shortcuts().count(), 3);
+        config.set_optional_hotkey(2, "F7");
+        assert_eq!(
+            config.screenshot_shortcuts().last(),
+            Some((Mode::FullScreen, "F7"))
+        );
+        assert_eq!(config.screenshot_shortcuts().count(), 4);
+        assert!(config.hotkeys().any(|key| key == "F7"));
+    }
+
+    #[test]
     fn replies_from_an_older_recorder_still_load() {
         let status: Status = serde_json::from_str(r#"{"recording":true}"#).unwrap();
         assert!(status.recording && status.file_recording.is_none());
@@ -1325,6 +1399,8 @@ mod tests {
             |c| c.sound_on_save = false,
             |c| c.keep_screenshots = true,
             |c| c.record_hotkey = Some("F8".into()),
+            |c| c.last_region_hotkey = Some("F8".into()),
+            |c| c.full_screen_hotkey = Some("F8".into()),
             |c| {
                 c.save_shortcuts = vec![SaveShortcut {
                     hotkey: "F7".into(),

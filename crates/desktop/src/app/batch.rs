@@ -193,6 +193,11 @@ impl ChromaApp {
         .detach();
     }
 
+    fn join_picked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let clips = self.picked_clips(cx);
+        self.run_batch(Batch::Join, clips, window, cx);
+    }
+
     fn run_batch(
         &mut self,
         batch: Batch,
@@ -204,7 +209,7 @@ impl ChromaApp {
             return;
         }
         self.batch = Some(batch.progress(clips.len()));
-        if !matches!(batch, Batch::Favorite(_)) {
+        if matches!(batch, Batch::Delete { .. } | Batch::Move(_)) {
             // A preview may hold its file open.
             self.stop_hover();
             self.select(None, cx);
@@ -216,17 +221,21 @@ impl ChromaApp {
                 .await;
             this.update_in(cx, |app, window, cx| {
                 app.batch = None;
-                if let Batch::Favorite(favorite) = report.batch {
-                    for path in &report.done {
-                        app.record_favorite(path, favorite, cx);
+                match report.batch {
+                    Batch::Favorite(favorite) => {
+                        for path in &report.done {
+                            app.record_favorite(path, favorite, cx);
+                        }
                     }
-                } else {
-                    let gone: HashSet<_> = report.done.iter().collect();
-                    if let Library::Ready(clips) = &mut app.library {
-                        clips.retain(|clip| !gone.contains(&clip.path));
+                    Batch::Delete { .. } | Batch::Move(_) => {
+                        let gone: HashSet<_> = report.done.iter().collect();
+                        if let Library::Ready(clips) = &mut app.library {
+                            clips.retain(|clip| !gone.contains(&clip.path));
+                        }
+                        app.prune_thumbnails();
+                        app.sync_details(cx);
                     }
-                    app.prune_thumbnails();
-                    app.sync_details(cx);
+                    Batch::Join => {}
                 }
                 match report.result() {
                     Ok(Some(text)) => {
@@ -298,6 +307,13 @@ impl ChromaApp {
                     cx.listener(|this, _, window, cx| this.toggle_picked_favorites(window, cx)),
                 ),
             )
+            .when(Batch::can_join(&clips), |el| {
+                el.child(
+                    action("join-selected", "Join")
+                        .tooltip("Make one clip of them, oldest first")
+                        .on_click(cx.listener(|this, _, window, cx| this.join_picked(window, cx))),
+                )
+            })
             .child(
                 action("move-selected", "Move to…")
                     .on_click(cx.listener(|this, _, window, cx| this.move_picked(window, cx))),
@@ -358,6 +374,9 @@ impl ChromaApp {
                 self.favorite_label(&clips).into(),
                 Self::toggle_picked_favorites,
             ))
+            .when(Batch::can_join(&clips), |menu| {
+                menu.item(item("Join into one clip".into(), Self::join_picked))
+            })
             .item(item("Move to…".into(), Self::move_picked))
             .item(item("Delete".into(), Self::confirm_delete_picked))
     }

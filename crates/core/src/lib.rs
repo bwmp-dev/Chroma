@@ -69,6 +69,11 @@ impl Service {
                     shots.modes().contains(&shot.mode),
                     "Screenshot mode unavailable in this session"
                 );
+                ensure!(
+                    shot.delay_seconds <= protocol::MAX_SCREENSHOT_DELAY,
+                    "A screenshot can wait up to {} seconds",
+                    protocol::MAX_SCREENSHOT_DELAY
+                );
                 shots.start(shot)?;
                 Response::ScreenshotStarted
             }
@@ -146,7 +151,8 @@ mod tests {
                 shot,
                 Screenshot {
                     mode: Mode::Region,
-                    save: true
+                    save: true,
+                    delay_seconds: 0,
                 }
             );
             Ok(())

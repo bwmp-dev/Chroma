@@ -33,21 +33,26 @@ pub fn show_error(error: &anyhow::Error) {
 
 pub fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let mode = match args.next().as_deref() {
-        Some("region") => Mode::Region,
-        Some("active") => Mode::Active,
-        Some("controls") => Mode::Controls,
-        _ => bail!("Use chroma-ctl screenshot [region|active|controls] [--save]"),
-    };
-    let destination = match args.next().as_deref() {
-        None => Destination::Copy,
-        Some("--save") => Destination::Save,
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        Some("--upload") => Destination::Upload,
-        _ => bail!("Unknown screenshot destination"),
-    };
-    if args.next().is_some() {
-        bail!("Only one destination is supported");
+    let mode = args
+        .next()
+        .and_then(|name| Mode::from_name(&name))
+        .context("Use chroma-ctl screenshot, which starts this with a mode")?;
+    let mut destination = Destination::Copy;
+    let mut delay = 0;
+    while let Some(option) = args.next() {
+        match option.as_str() {
+            "--save" => destination = Destination::Save,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            "--upload" => destination = Destination::Upload,
+            "--delay" => {
+                delay = args
+                    .next()
+                    .and_then(|seconds| seconds.parse().ok())
+                    .filter(|seconds| *seconds <= protocol::MAX_SCREENSHOT_DELAY)
+                    .context("Unknown screenshot delay")?;
+            }
+            _ => bail!("Unknown screenshot option"),
+        }
     }
     let dir = protocol::config_path();
     std::fs::create_dir_all(dir.parent().context("No settings directory")?)?;
@@ -62,6 +67,7 @@ pub fn run() -> Result<()> {
         Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
         Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
     }
+    std::thread::sleep(std::time::Duration::from_secs(delay.into()));
     let mut builder = EventLoop::<Event>::with_user_event();
     #[cfg(target_os = "macos")]
     {

@@ -72,6 +72,11 @@ impl FrameReader {
     pub fn rewind(&mut self) -> Result<()> {
         self.video.seek(0)
     }
+
+    /// Continues from the keyframe at or before a time.
+    pub fn seek(&mut self, seconds: f64) -> Result<()> {
+        self.video.seek((seconds.max(0.0) * HNS_PER_SEC) as i64)
+    }
 }
 
 /// A source reader set up to deliver the first video stream as RGB32.

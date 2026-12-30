@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     app::Destination,
-    selection::{COLORS, Frame, Rect, Selection, Tool},
+    selection::{COLORS, Frame, Point, Rect, Selection, Tool},
 };
 use ab_glyph::FontRef;
 use image::{GrayImage, RgbaImage};
@@ -74,11 +74,8 @@ pub fn paint(
         right: region.right + t,
         bottom: region.bottom + t,
     };
-    let outline = if selection.region.is_none() && region == monitor {
-        region
-    } else {
-        outer
-    };
+    // Around a whole monitor, the outline would be off its screen.
+    let outline = if region == monitor { region } else { outer };
     canvas.outline(outline, t, ACCENT);
 
     if selection.tool == Tool::Move && bar.is_some() {
@@ -104,8 +101,73 @@ pub fn paint(
     }
 }
 
-pub fn hint(canvas: &mut Canvas<'_>, monitor: Rect, scale: f32) {
-    let text = "Drag to select an area     |     Esc  Cancel";
+/// The pixels around the pointer enlarged, with its position on screen.
+pub fn magnifier(canvas: &mut Canvas<'_>, frame: &Frame, cursor: Point, monitor: Rect, scale: f32) {
+    const AROUND: i32 = 7;
+    let zoom = (8. * scale).round().max(1.) as u32;
+    let side = (2 * AROUND as u32 + 1) * zoom;
+    let gap = (20. * scale) as u32;
+    let t = scale.round().max(1.) as u32;
+    let label = (28. * scale) as u32;
+    if side + 2 * gap > monitor.width() || side + label + 2 * gap > monitor.height() {
+        return;
+    }
+    // Beside the pointer, on the side that has room.
+    let place = |at: u32, size: u32, end: u32| {
+        if at + gap + size <= end {
+            at + gap
+        } else {
+            at.saturating_sub(gap + size)
+        }
+    };
+    let left = place(cursor.x, side, monitor.right).max(monitor.left);
+    let top = place(cursor.y, side + label, monitor.bottom).max(monitor.top);
+    // The pointer reaches one past the last pixel, so an area can include it.
+    let x = cursor.x.min(frame.width - 1);
+    let y = cursor.y.min(frame.height - 1);
+    for (row, dy) in (0..).zip(-AROUND..=AROUND) {
+        for (column, dx) in (0..).zip(-AROUND..=AROUND) {
+            let source = x.checked_add_signed(dx).zip(y.checked_add_signed(dy));
+            let color = source
+                .filter(|(x, y)| *x < frame.width && *y < frame.height)
+                .map_or(PANEL, |(x, y)| {
+                    frame.pixels[(y * frame.width + x) as usize] & 0xffffff
+                });
+            canvas.fill(
+                Rect::at(left + column * zoom, top + row * zoom, zoom, zoom),
+                color,
+            );
+        }
+    }
+    let center = AROUND as u32 * zoom;
+    let pixel = Rect::at(left + center, top + center, zoom, zoom);
+    let around = Rect::at(
+        pixel.left.saturating_sub(t),
+        pixel.top.saturating_sub(t),
+        zoom + 2 * t,
+        zoom + 2 * t,
+    );
+    canvas.outline(around, t, PANEL);
+    canvas.outline(pixel, t, INK);
+    canvas.outline(Rect::at(left, top, side, side), t, ACCENT);
+    let position = format!(
+        "{}, {}",
+        frame.origin.0 + x as i32,
+        frame.origin.1 + y as i32
+    );
+    let below = top + side + (4. * scale) as u32;
+    label_box(canvas, &position, left + side / 2, below, scale, monitor);
+}
+
+pub fn hint(canvas: &mut Canvas<'_>, monitor: Rect, scale: f32, last_region: bool) {
+    let last = if last_region {
+        "L  Last region     |     "
+    } else {
+        ""
+    };
+    let text =
+        format!("Drag to select an area     |     F  Full screen     |     {last}Esc  Cancel");
+    let text = text.as_str();
     let size = 15. * scale;
     let width = canvas.measure(text, size) + (26. * scale) as u32;
     let height = (42. * scale) as u32;
@@ -286,7 +348,6 @@ fn draw_toolbar(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::selection::Point;
 
     fn frame() -> Frame {
         Frame {
@@ -313,6 +374,60 @@ mod tests {
         assert_eq!(&pixels[43..], &dimmed[43..]);
         background(&mut pixels, &frame, None);
         assert_eq!(pixels, dimmed);
+    }
+
+    #[test]
+    fn pixelated_areas_lose_detail_and_the_rest_stays() {
+        let mut frame = frame();
+        for (index, pixel) in frame.pixels.iter_mut().enumerate() {
+            *pixel = if index % 2 == 0 { 0xffffff } else { 0 };
+        }
+        let font = FontRef::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT).unwrap();
+        let mut s = Selection::default();
+        s.region = Some(Rect::at(10, 10, 80, 70));
+        s.tool = Tool::Pixelate;
+        s.cursor = Point { x: 20, y: 20 };
+        s.press(1., None);
+        s.motion(Point { x: 50, y: 45 }, 120, 100);
+        s.release(false);
+        let image = output(&frame, &s, s.region.unwrap(), &font);
+        for (x, y, pixel) in image.enumerate_pixels() {
+            let covered = (10..40).contains(&x) && (10..35).contains(&y);
+            assert_eq!(pixel.0 == [128, 128, 128, 255], covered, "{x}, {y}");
+        }
+    }
+
+    #[test]
+    fn the_magnifier_centers_the_pixel_under_the_pointer_and_stays_on_the_monitor() {
+        let (width, height) = (400, 300);
+        let mut frame = Frame {
+            origin: (-400, 0),
+            pointer: Point::default(),
+            width,
+            height,
+            pixels: vec![0x123456; (width * height) as usize],
+        };
+        let font = FontRef::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT).unwrap();
+        let monitor = Rect::at(0, 0, width, height);
+        for (x, y) in [(0, 0), (200, 150), (width, height), (width, 0)] {
+            let at = Point { x, y };
+            let (px, py) = (x.min(width - 1), y.min(height - 1));
+            let index = (py * width + px) as usize;
+            frame.pixels[index] = 0xff0000;
+            let mut pixels = vec![0; frame.pixels.len()];
+            let mut canvas = Canvas {
+                pixels: &mut pixels,
+                bounds: monitor,
+                clip: monitor,
+                font: &font,
+            };
+            magnifier(&mut canvas, &frame, at, monitor, 1.);
+            frame.pixels[index] = 0x123456;
+            // One enlarged pixel without its outline.
+            assert_eq!(pixels.iter().filter(|p| **p == 0xff0000).count(), 36);
+            assert_eq!(pixels.iter().filter(|p| **p == ACCENT).count(), 4 * 119);
+            assert_eq!(pixels[index], 0, "it leaves the pointer free");
+        }
     }
 
     #[test]

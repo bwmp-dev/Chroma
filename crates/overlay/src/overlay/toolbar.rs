@@ -16,9 +16,9 @@ pub enum Button {
 
 use Button::{Cancel, Color, Export, Undo};
 use Destination::{Copy, Save, Upload};
-use Tool::{Arrow, Box, Ellipse, Highlight, Line, Move, Pen, Redact, Step, Text};
+use Tool::{Arrow, Box, Ellipse, Highlight, Line, Move, Pen, Pixelate, Redact, Step, Text};
 
-const BUTTONS: [Button; 16 + cfg!(windows) as usize] = [
+const BUTTONS: [Button; 17 + cfg!(windows) as usize] = [
     Button::Tool(Move),
     Button::Tool(Pen),
     Button::Tool(Line),
@@ -29,6 +29,7 @@ const BUTTONS: [Button; 16 + cfg!(windows) as usize] = [
     Button::Tool(Text),
     Button::Tool(Step),
     Button::Tool(Redact),
+    Button::Tool(Pixelate),
     Color,
     Undo,
     Export(Copy),
@@ -52,6 +53,7 @@ impl Button {
             Self::Tool(Text) => "Text    T",
             Self::Tool(Step) => "Numbered step    N",
             Self::Tool(Redact) => "Redact    B",
+            Self::Tool(Pixelate) => "Pixelate    M",
             Self::Tool(Tool::Crop) => unreachable!("the selected area is the crop"),
             Color => "Next color",
             Undo => "Undo    Ctrl+Z",

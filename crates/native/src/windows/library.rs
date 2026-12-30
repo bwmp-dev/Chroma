@@ -29,6 +29,7 @@ const WARNING_GLYPH: &str = "\u{E7BA}";
 const SELECT_ALL_GLYPH: &str = "\u{E8B3}";
 const STAR_GLYPH: &str = "\u{E734}";
 const MOVE_GLYPH: &str = "\u{E8DE}";
+const JOIN_GLYPH: &str = "\u{EA3C}";
 const DELETE_GLYPH: &str = "\u{E74D}";
 const ALL_GAMES: &str = "All games";
 
@@ -112,6 +113,8 @@ pub enum Work {
     Open(Clip),
     /// Ask for the folder in `Event::Folder`.
     ChooseFolder,
+    /// Let the user drop these files on another app.
+    Drag(Vec<PathBuf>),
     /// Call `Library::scroll_to`.
     Scroll(f64),
 }
@@ -408,6 +411,13 @@ impl Library {
                     self.stop_preview();
                 }
             }
+            CardAction::Drag(path) => {
+                self.stop_preview();
+                let files = self.session.selection().dragged(&path);
+                if !files.is_empty() {
+                    work.push(Work::Drag(files));
+                }
+            }
             CardAction::Key(command) if !self.dialogs.is_open() => self.key(command, work),
             CardAction::Key(_) => {}
             CardAction::Open(path) => {
@@ -496,6 +506,7 @@ impl Library {
                 self.redraw();
                 work.push(Work::ChooseFolder);
             }
+            SelectionAction::Join => self.start(Batch::Join, work),
             SelectionAction::Delete => {
                 let clips = self.session.selected_clips();
                 let removal = Removal::new(clips, self.session.favorites());
@@ -969,6 +980,7 @@ impl Library {
                 Batch::Favorite(false) => "Remove from favorites",
                 _ => "Add to favorites",
             },
+            can_join: Batch::can_join(&clips),
             is_enabled: !self.is_busy(),
         }
     }
@@ -998,6 +1010,7 @@ impl Library {
         };
         let glyph = |action| match action {
             SelectionAction::Move => MOVE_GLYPH,
+            SelectionAction::Join => JOIN_GLYPH,
             SelectionAction::Favorite => STAR_GLYPH,
             _ => DELETE_GLYPH,
         };
@@ -1009,6 +1022,7 @@ impl Library {
         )];
         buttons.extend(
             menu.items()
+                .into_iter()
                 .map(|(label, action)| button(glyph(action), label, action, can_change)),
         );
         buttons.push(

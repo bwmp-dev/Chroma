@@ -95,6 +95,7 @@ fn icon(tool: Tool) -> IconName {
         Tool::Text => IconName::Type,
         Tool::Step => IconName::ListOrdered,
         Tool::Redact => IconName::EyeOff,
+        Tool::Pixelate => IconName::Grid3x3,
         Tool::Crop => IconName::Crop,
     }
 }

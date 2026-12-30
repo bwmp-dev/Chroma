@@ -275,6 +275,16 @@ pub fn sibling_path(path: &Path, suffix: &str) -> PathBuf {
     candidate
 }
 
+/// A free name next to the clip for a GIF of it.
+pub fn gif_path(clip: &Path) -> PathBuf {
+    let path = clip.with_extension("gif");
+    if path.exists() {
+        sibling_path(&path, "copy")
+    } else {
+        path
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -435,6 +445,9 @@ mod tests {
             sibling_path(&renamed, "trim"),
             dir.join("Big play_trim2.mp4")
         );
+        assert_eq!(gif_path(&renamed), dir.join("Big play.gif"));
+        fs::write(dir.join("Big play.gif"), b"g").unwrap();
+        assert_eq!(gif_path(&renamed), dir.join("Big play_copy.gif"));
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -4,6 +4,8 @@ use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use photo::Output;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use gpui::{
     AnyElement, AppContext, Context, Entity, EventEmitter, Focusable, ImageSource,
@@ -23,6 +25,7 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 use library::editing::{
     MIN_TRIM, MIX_NAME, Sources, encode_for_sharing, filmstrip_times, saved_audio_names, set_edge,
+    trim,
 };
 use media::trim::ClipInfo;
 
@@ -31,6 +34,8 @@ use crate::preview::{FILMSTRIP_WIDTH, PREVIEW_WIDTH, to_image};
 use media::player::{Player, PlayerEvent};
 
 actions!(chroma, [CancelRename]);
+
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Key context around the rename field, so Escape cancels the rename instead of closing the clip.
 pub const RENAME_CONTEXT: &str = "ClipRename";
@@ -48,10 +53,12 @@ pub enum DetailsEvent {
 enum Export {
     Discord(u64),
     Upload,
+    Gif,
 }
 
 enum Exported {
     File(PathBuf, u64),
+    Gif(PathBuf, u64),
     Link(String),
 }
 
@@ -92,7 +99,8 @@ pub struct ClipDetails {
     strip: std::rc::Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
     drag: Option<Handle>,
     range: (f64, f64),
-    trimming: bool,
+    /// How much of the trimmed copy is saved, in percent.
+    trimming: Option<Arc<AtomicU32>>,
     /// Size limit in MB of the Discord copy being made.
     exporting: Option<Export>,
     /// In-app playback, started the first time Play is pressed.
@@ -122,7 +130,7 @@ impl ClipDetails {
             || self.rename.is_some()
             || self.exporting.is_some()
             || self.photo.busy
-            || self.trimming
+            || self.trimming.is_some()
             || self.muting
             || self.deleting
     }
@@ -163,7 +171,7 @@ impl ClipDetails {
             strip: Default::default(),
             drag: None,
             range: (0.0, 0.0),
-            trimming: false,
+            trimming: None,
             exporting: None,
             playback: None,
             saved_audio: None,
@@ -485,29 +493,36 @@ impl ClipDetails {
         let source = self.source_path();
         let keep = self.mixer.preview.clone();
         let destination = clips::sibling_path(&self.clip.path, "trim");
-        self.trimming = true;
+        let percent = Arc::new(AtomicU32::new(0));
+        self.trimming = Some(percent.clone());
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            while this
+                .update(cx, |this, cx| {
+                    cx.notify();
+                    this.trimming.is_some()
+                })
+                .unwrap_or(false)
+            {
+                cx.background_executor().timer(PROGRESS_INTERVAL).await;
+            }
+        })
+        .detach();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
                     let _keep = keep;
-                    media::trim::trim(&source, &destination, start, end)
-                        .map(|cut| (destination, cut))
+                    trim(&source, &destination, (start, end), |value| {
+                        percent.store(value, Ordering::Relaxed)
+                    })
+                    .map(|saved| (destination, saved))
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
-                this.trimming = false;
+                this.trimming = None;
                 match result {
-                    Ok((path, cut)) => {
-                        let name = path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned();
-                        window.push_notification(
-                            Notification::success(format!("Saved {name} ({:.1} s)", end - cut)),
-                            cx,
-                        );
+                    Ok((path, saved)) => {
+                        window.push_notification(Notification::success(saved), cx);
                         cx.emit(DetailsEvent::CopySaved(path));
                     }
                     Err(e) => window.push_notification(
@@ -537,8 +552,16 @@ impl ClipDetails {
             let result = cx
                 .background_spawn(async move {
                     let _keep = keep;
-                    let Export::Discord(megabytes) = target else {
-                        return share_clip(&source, start, end, audio);
+                    let megabytes = match target {
+                        Export::Discord(megabytes) => megabytes,
+                        Export::Upload => return share_clip(&source, start, end, audio),
+                        Export::Gif => {
+                            let destination = clips::gif_path(&original);
+                            return media::gif::export(&source, &destination, start, end, |_| {
+                                Ok(())
+                            })
+                            .map(|bytes| Exported::Gif(destination, bytes));
+                        }
                     };
                     let destination = clips::sibling_path(&original, &format!("{megabytes}MB"));
                     media::export::export(
@@ -574,6 +597,16 @@ impl ClipDetails {
                             cx,
                         );
                         cx.emit(DetailsEvent::LibraryChanged(Some(this.clip.path.clone())));
+                    }
+                    Ok(Exported::Gif(path, bytes)) => {
+                        let size = bytes as f64 / 1_000_000.0;
+                        let name = path.file_name().unwrap_or_default().display();
+                        let copied = clips::copy_to_clipboard(&path).is_ok();
+                        let also = if copied { " and copied it" } else { "" };
+                        window.push_notification(
+                            Notification::success(format!("Saved {name} ({size:.1} MB){also}.")),
+                            cx,
+                        );
                     }
                     Err(e) => window.push_notification(
                         Notification::error(format!("Couldn’t export clip: {e}")),
@@ -1017,6 +1050,7 @@ impl ClipDetails {
         let legacy = self.saved_audio.is_some() && self.mixer.preview.is_none() && !self.blocked();
         let sources = self.sources();
         let can_export = self.duration() > 0. && !self.blocked();
+        let short_enough = self.duration() <= media::gif::MAX_SECONDS;
         let can_copy = !self.blocked() && (!photo || !self.photo.busy && self.preview.is_some());
         let title = self.render_title(cx).into_any_element();
         let theme = cx.theme();
@@ -1200,6 +1234,20 @@ impl ClipDetails {
                                                     );
                                                 }
                                                 let owner = copy_owner.clone();
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(if short_enough {
+                                                        "GIF"
+                                                    } else {
+                                                        "GIF · trim to a minute first"
+                                                    })
+                                                    .disabled(!can_export || !short_enough)
+                                                    .on_click(move |_, w, cx| {
+                                                        let _ = owner.update(cx, |d, cx| {
+                                                            d.export(Export::Gif, w, cx)
+                                                        });
+                                                    }),
+                                                );
+                                                let owner = copy_owner.clone();
                                                 menu = menu.separator().item(
                                                     PopupMenuItem::new("Open in video player")
                                                         .on_click(move |_, w, cx| {
@@ -1229,7 +1277,7 @@ impl ClipDetails {
     fn scrub_trim(&mut self, x: gpui::Pixels, begin: bool, cx: &mut Context<Self>) {
         let area = self.strip.get();
         let width = f32::from(area.size.width);
-        if width <= 0. || self.trimming {
+        if width <= 0. || self.trimming.is_some() {
             return;
         }
         let duration = self.duration();
@@ -1433,7 +1481,7 @@ impl ClipDetails {
                         Button::new("cancel-trim")
                             .ghost()
                             .label("Cancel")
-                            .disabled(self.trimming)
+                            .disabled(self.trimming.is_some())
                             .on_click(cx.listener(|this, _, w, cx| {
                                 this.back(w, cx);
                             })),
@@ -1441,9 +1489,13 @@ impl ClipDetails {
                     .child(
                         Button::new("save-trim")
                             .primary()
-                            .label("Save trimmed copy")
-                            .tooltip("Starts at the preceding keyframe")
-                            .loading(self.trimming)
+                            .label(match &self.trimming {
+                                Some(percent) => {
+                                    format!("Saving… {}%", percent.load(Ordering::Relaxed))
+                                }
+                                None => "Save trimmed copy".into(),
+                            })
+                            .loading(self.trimming.is_some())
                             .disabled(whole || self.blocked() || end - start < MIN_TRIM)
                             .on_click(cx.listener(|this, _, w, cx| this.save_trim(w, cx))),
                     ),

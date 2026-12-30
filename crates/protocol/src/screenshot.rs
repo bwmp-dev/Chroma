@@ -9,7 +9,39 @@ pub enum Mode {
     Region,
     Controls,
     Active,
+    /// The area of the last screenshot.
+    LastRegion,
+    /// The monitor under the pointer.
+    FullScreen,
 }
+
+impl Mode {
+    const ALL: [Self; 5] = [
+        Self::Region,
+        Self::Controls,
+        Self::Active,
+        Self::LastRegion,
+        Self::FullScreen,
+    ];
+
+    /// What the command line calls it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Region => "region",
+            Self::Controls => "controls",
+            Self::Active => "active",
+            Self::LastRegion => "last-region",
+            Self::FullScreen => "full-screen",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.name() == name)
+    }
+}
+
+/// The longest wait before a screenshot, as another can't be taken meanwhile.
+pub const MAX_SCREENSHOT_DELAY: u32 = 60;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -17,6 +49,23 @@ pub struct Screenshot {
     pub mode: Mode,
     #[serde(default)]
     pub save: bool,
+    /// Seconds to wait first. Left out when zero, as older recorders don't know it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub delay_seconds: u32,
+}
+
+impl From<Mode> for Screenshot {
+    fn from(mode: Mode) -> Self {
+        Self {
+            mode,
+            save: false,
+            delay_seconds: 0,
+        }
+    }
+}
+
+fn is_zero(number: &u32) -> bool {
+    *number == 0
 }
 
 #[derive(Default, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -151,6 +200,25 @@ mod tests {
             read_response(&mut wire, false).unwrap(),
             Response::Ok
         ));
+    }
+
+    #[test]
+    fn a_screenshot_without_a_delay_is_one_older_recorders_understand() {
+        let mut shot = Screenshot::from(Mode::Region);
+        let json = serde_json::to_string(&shot).unwrap();
+        assert_eq!(json, r#"{"mode":"region","save":false}"#);
+        assert_eq!(serde_json::from_str::<Screenshot>(&json).unwrap(), shot);
+        shot.delay_seconds = 5;
+        let json = serde_json::to_string(&shot).unwrap();
+        assert_eq!(serde_json::from_str::<Screenshot>(&json).unwrap(), shot);
+    }
+
+    #[test]
+    fn every_mode_is_found_by_its_name() {
+        for mode in Mode::ALL {
+            assert_eq!(Mode::from_name(mode.name()), Some(mode));
+        }
+        assert_eq!(Mode::from_name("window"), None);
     }
 
     #[test]

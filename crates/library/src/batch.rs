@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::browse;
 use crate::clips::{self, Clip};
+use crate::editing;
 use crate::platform::rename_new;
 use crate::session::ClipAction;
 
@@ -18,9 +19,15 @@ pub enum Batch {
     Favorite(bool),
     /// Move them to this folder.
     Move(PathBuf),
+    /// Make one clip of them, oldest first, and keep the originals.
+    Join,
 }
 
 impl Batch {
+    pub fn can_join(clips: &[Clip]) -> bool {
+        clips.len() > 1 && !clips.iter().any(Clip::screenshot)
+    }
+
     /// Adds the clips to the favorites, or removes them if they all are favorites.
     pub fn favorite(clips: &[Clip], favorites: &HashSet<String>) -> Self {
         let all = clips
@@ -34,6 +41,7 @@ impl Batch {
             Self::Delete { .. } => ClipAction::Delete,
             Self::Favorite(_) => ClipAction::Favorite,
             Self::Move(_) => ClipAction::Move,
+            Self::Join => ClipAction::Join,
         }
     }
 
@@ -43,6 +51,7 @@ impl Batch {
             Self::Delete { .. } => format!("Deleting {count}…"),
             Self::Favorite(_) => "Updating favorites…".into(),
             Self::Move(_) => format!("Moving {count}…"),
+            Self::Join => format!("Joining {count} clips…"),
         }
     }
 }
@@ -136,7 +145,7 @@ impl Removal {
 pub struct Report {
     pub batch: Batch,
     total: usize,
-    /// Those that are deleted, moved or changed.
+    /// Those that are deleted, moved or changed, or the new clip that was made of all.
     pub done: Vec<PathBuf>,
     /// Why the others aren't. A clip that left the folder with something left undone is in both.
     pub failed: Vec<(PathBuf, String)>,
@@ -153,6 +162,11 @@ impl Report {
                 let count = counted(self.done.len(), "item");
                 let folder = folder.file_name().unwrap_or(folder.as_os_str()).display();
                 Some(format!("Moved {count} to {folder}"))
+            }
+            Batch::Join => {
+                let name = self.done.first().and_then(|path| path.file_name());
+                let name = name.unwrap_or_default().display();
+                Some(format!("Joined {} clips into {name}", self.total))
             }
             Batch::Delete { .. } | Batch::Favorite(_) => None,
         })
@@ -184,6 +198,7 @@ impl Report {
             Batch::Delete { .. } => "delete",
             Batch::Favorite(_) => "update",
             Batch::Move(_) => "move",
+            Batch::Join => return format!("Couldn't join the clips: {}", self.failed[0].1),
         };
         format!(
             "Couldn't {verb} {} of {}: {}",
@@ -200,6 +215,7 @@ pub fn run(batch: Batch, clips: &[Clip]) -> Report {
         Batch::Delete { favorites } => delete(clips, *favorites, clips::move_to_recycle_bin),
         Batch::Favorite(favorite) => set_favorites(clips, *favorite),
         Batch::Move(folder) => move_all(clips, folder, rename_new),
+        Batch::Join => join(clips),
     };
     Report {
         batch,
@@ -286,6 +302,20 @@ fn set_favorites(clips: &[Clip], favorite: bool) -> Outcome {
     });
     let done = existing.into_iter().map(|clip| clip.path.clone());
     (done.collect(), missing.collect())
+}
+
+fn join(clips: &[Clip]) -> Outcome {
+    let mut ordered: Vec<_> = clips.iter().collect();
+    ordered.sort_by(|a, b| (a.modified, &a.name).cmp(&(b.modified, &b.name)));
+    let paths: Vec<_> = ordered.iter().map(|clip| clip.path.clone()).collect();
+    let Some(first) = paths.first() else {
+        return Default::default();
+    };
+    let joined = clips::sibling_path(first, "joined");
+    match editing::join(&paths, &joined) {
+        Ok(()) => (vec![joined], Vec::new()),
+        Err(e) => (Vec::new(), vec![(first.clone(), format!("{e:#}"))]),
+    }
 }
 
 type Rename = fn(&Path, &Path) -> io::Result<()>;
@@ -684,6 +714,64 @@ mod tests {
         assert_eq!(Batch::favorite(both, &favorites()), Batch::Favorite(false));
         assert_eq!(run(Batch::Favorite(false), both).result(), Ok(None));
         assert!(favorites().is_empty());
+    }
+
+    #[test]
+    fn a_failed_join_says_why_and_leaves_nothing() {
+        let (library, _, clips) = library(&["a.mp4", "b.mp4", "c.png"]);
+        assert!(Batch::can_join(&clips[..2]));
+        assert!(!Batch::can_join(&clips[..1]) && !Batch::can_join(&clips));
+        let report = run(Batch::Join, &clips[..2]);
+        assert!(report.done.is_empty());
+        let error = report.result().unwrap_err();
+        assert!(
+            error.starts_with("Couldn't join the clips: reading "),
+            "{error}"
+        );
+        assert_eq!(files(library.path()), ["a.mp4", "b.mp4", "c.png"]);
+
+        let report = Report {
+            batch: Batch::Join,
+            total: 2,
+            done: vec!["a_joined.mp4".into()],
+            failed: Vec::new(),
+        };
+        let text = "Joined 2 clips into a_joined.mp4".to_string();
+        assert_eq!(report.result(), Ok(Some(text)));
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg and a video encoder"]
+    fn clips_are_joined_oldest_first_whatever_their_sound() {
+        let (library, _, _) = library(&[]);
+        let clip = |name: &str, seconds: &str, rate: &str, day: u64| {
+            let path = library.path().join(name);
+            let made = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-nostdin", "-f", "lavfi", "-i"])
+                .arg("testsrc2=size=320x180:rate=30")
+                .args(["-f", "lavfi", "-i", "sine=frequency=440"])
+                .args(["-t", seconds, "-ar", rate, "-ac", "2", "-c:a", "aac"])
+                .args(["-c:v", "libx264", "-bf", "0"])
+                .arg(&path)
+                .status();
+            assert!(made.unwrap().success());
+            let file = File::options().write(true).open(&path).unwrap();
+            let time = SystemTime::UNIX_EPOCH + Duration::from_secs(day * 86_400);
+            file.set_modified(time).unwrap();
+        };
+        clip("a.mp4", "1", "48000", 2);
+        clip("b.mp4", "2", "44100", 1);
+        let clips = clips::scan(library.path()).unwrap();
+        let report = run(Batch::Join, &clips);
+        let joined = library.path().join("b_joined.mp4");
+        assert_eq!(
+            (report.failed, &report.done),
+            (vec![], &vec![joined.clone()])
+        );
+        let info = media::trim::probe(&joined).unwrap();
+        assert!((info.duration - 3.0).abs() < 0.05, "{}", info.duration);
+        assert_eq!(info.audio_tracks.len(), 1);
+        assert_eq!(files(library.path()), ["a.mp4", "b.mp4", "b_joined.mp4"]);
     }
 
     #[test]

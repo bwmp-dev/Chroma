@@ -72,7 +72,7 @@ impl ClipDetails {
             || self.muting
             || self.deleting
             || self.exporting.is_some()
-            || self.trimming
+            || self.trimming.is_some()
     }
     fn update_mix(&mut self, cx: &mut Context<Self>) {
         self.mixer.generation += 1;

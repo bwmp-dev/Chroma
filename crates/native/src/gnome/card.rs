@@ -55,6 +55,7 @@ pub fn menu(path: &Path) -> gio::Menu {
 
 pub const FAVORITE_SELECTION: &str = "selection-favorite";
 pub const MOVE_SELECTION: &str = "selection-move";
+pub const JOIN_SELECTION: &str = "selection-join";
 pub const DELETE_SELECTION: &str = "selection-delete";
 
 /// The menu of all selected clips.
@@ -64,6 +65,7 @@ pub fn selection_menu(all_favorites: bool) -> gio::Menu {
     for items in [
         &[
             (favorite, FAVORITE_SELECTION, None),
+            ("Join into One Clip", JOIN_SELECTION, None),
             ("Move to Folder…", MOVE_SELECTION, None),
         ][..],
         &[("Move to Trash", DELETE_SELECTION, Some("Delete"))],
@@ -388,6 +390,32 @@ impl Card {
             send(Event::Menu(x, y));
         });
         self.root.add_controller(long_press);
+    }
+
+    /// Lets the user drag these files from the card to another app.
+    pub fn connect_drag(self: &Rc<Self>, files: impl Fn(&Path) -> Vec<PathBuf> + 'static) {
+        let drag = gtk::DragSource::builder()
+            .actions(gdk::DragAction::COPY)
+            .build();
+        drag.connect_prepare(clone!(
+            #[weak(rename_to = this)]
+            self,
+            #[upgrade_or]
+            None,
+            move |drag, x, y| {
+                // Before `files` stops the preview, as a changed card draws in the wrong place.
+                let picture = gtk::WidgetPaintable::new(Some(&this.face)).current_image();
+                let files = files(&this.clip()?.path);
+                if files.is_empty() {
+                    return None;
+                }
+                drag.set_icon(Some(&picture), x as i32, y as i32);
+                let files: Vec<_> = files.iter().map(gio::File::for_path).collect();
+                let files = gdk::FileList::from_array(&files);
+                Some(gdk::ContentProvider::for_value(&files.to_value()))
+            }
+        ));
+        self.face.add_controller(drag);
     }
 
     pub fn widget(&self) -> &gtk::Widget {

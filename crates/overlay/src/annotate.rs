@@ -6,7 +6,7 @@ use crate::raster::{Canvas, STEP_RADIUS};
 use crate::selection::{Mark, Point, Rect, Selection, Tool};
 
 /// Each tool with its name and key.
-pub const TOOLS: [(Tool, &str, &str); 11] = [
+pub const TOOLS: [(Tool, &str, &str); 12] = [
     (Tool::Move, "Move", "v"),
     (Tool::Pen, "Pen", "p"),
     (Tool::Line, "Line", "l"),
@@ -17,6 +17,7 @@ pub const TOOLS: [(Tool, &str, &str); 11] = [
     (Tool::Text, "Text", "t"),
     (Tool::Step, "Numbered step", "n"),
     (Tool::Redact, "Redact", "b"),
+    (Tool::Pixelate, "Pixelate", "m"),
     (Tool::Crop, "Crop", "x"),
 ];
 

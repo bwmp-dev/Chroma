@@ -25,6 +25,7 @@ fn glyph(tool: Tool) -> &'static str {
         Tool::Text => "\u{E8D2}",
         Tool::Step => "\u{F146}",
         Tool::Redact => "\u{ED1A}",
+        Tool::Pixelate => "\u{E80A}",
         Tool::Crop => "\u{E7A8}",
     }
 }

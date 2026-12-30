@@ -7,19 +7,24 @@ use std::process::Command;
 
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
+use windows::Win32::System::Com::{CoTaskMemFree, IDataObject};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::System::Ole::{
+    CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY, OleInitialize, OleUninitialize,
+};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW,
     RegSetKeyValueW,
 };
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    DROPFILES, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
-    FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW, SHFileOperationW, ShellExecuteW,
+    BHID_DataObject, DROPFILES, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI,
+    FOF_SILENT, FOF_WANTNUKEWARNING, SHCreateShellItemArrayFromIDLists, SHDoDragDrop,
+    SHFILEOPSTRUCTW, SHFileOperationW, SHParseDisplayName, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, MB_ICONERROR,
@@ -180,6 +185,41 @@ pub fn copy_to_clipboard(path: &Path) -> io::Result<()> {
     };
     data.extend(list.into_iter().flat_map(u16::to_ne_bytes));
     set_clipboard(CF_HDROP.0, &data)
+}
+
+/// Lets the user drop copies of the files on another app, and returns once they did or gave up.
+/// Must be called on a window's thread while a mouse button is held. Windows are drawn meanwhile.
+pub fn drag_files(paths: &[PathBuf]) -> io::Result<()> {
+    let items = paths
+        .iter()
+        .map(|path| ItemId::parse(path))
+        .collect::<io::Result<Vec<_>>>()?;
+    let ids: Vec<_> = items.iter().map(|item| item.0.cast_const()).collect();
+    unsafe {
+        OleInitialize(None)?;
+        let result = SHCreateShellItemArrayFromIDLists(&ids)
+            .and_then(|files| files.BindToHandler(None, &BHID_DataObject))
+            .and_then(|data: IDataObject| SHDoDragDrop(None, &data, None, DROPEFFECT_COPY));
+        OleUninitialize();
+        result?;
+    }
+    Ok(())
+}
+
+struct ItemId(*mut ITEMIDLIST);
+
+impl ItemId {
+    fn parse(path: &Path) -> io::Result<Self> {
+        let mut id = std::ptr::null_mut();
+        unsafe { SHParseDisplayName(&HSTRING::from(path), None, &mut id, 0, None)? };
+        Ok(Self(id))
+    }
+}
+
+impl Drop for ItemId {
+    fn drop(&mut self) {
+        unsafe { CoTaskMemFree(Some(self.0.cast())) };
+    }
 }
 
 pub fn copy_text(text: &str) -> io::Result<()> {

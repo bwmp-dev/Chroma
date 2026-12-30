@@ -1052,6 +1052,7 @@ version = "0.1.4"
 dependencies = [
  "anyhow",
  "bytes",
+ "gif",
  "gstreamer",
  "gstreamer-app",
  "gstreamer-video",

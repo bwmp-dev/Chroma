@@ -139,7 +139,7 @@ fn run() -> Result<()> {
             WM_HOTKEY => match msg.wParam.0.checked_sub(1).and_then(|i| shortcuts.get(i)) {
                 Some(Shortcut::Save(seconds)) => save_clip_async(engine.clone(), *seconds),
                 Some(Shortcut::Record) => toggle_recording_async(engine.clone()),
-                Some(Shortcut::Screenshot(mode)) => screenshots::take(&service, *mode, false),
+                Some(Shortcut::Screenshot(mode)) => screenshots::take(&service, (*mode).into()),
                 None => {}
             },
             voice::WM_VOICE_CLIP => {
@@ -179,7 +179,7 @@ fn run() -> Result<()> {
                 } else if event.id == tray.record.id() {
                     toggle_recording_async(engine.clone());
                 } else if let Some(shot) = tray.screenshot(&event.id) {
-                    screenshots::take(&service, shot.mode, shot.save);
+                    screenshots::take(&service, shot);
                 } else if event.id == tray.open.id() {
                     screenshots::open_manager();
                 } else if event.id == tray.quit.id() {
@@ -206,25 +206,24 @@ fn run() -> Result<()> {
 
 fn register_shortcuts(engine: &Engine, modes: &[Mode]) -> Vec<Shortcut> {
     let config = engine.config();
-    let mut keys: Vec<(&String, Shortcut)> = protocol::SCREENSHOT_MODES
-        .into_iter()
-        .zip(&config.screenshot_hotkeys)
+    let mut keys: Vec<(&str, Shortcut)> = config
+        .screenshot_shortcuts()
         .filter(|(mode, _)| modes.contains(mode))
         .map(|(mode, key)| (key, Shortcut::Screenshot(mode)))
         .collect();
     if !config.screenshots_only {
-        keys.push((&config.hotkey, Shortcut::Save(None)));
+        keys.push((config.hotkey.as_str(), Shortcut::Save(None)));
         keys.extend(
             config
                 .save_shortcuts
                 .iter()
-                .map(|extra| (&extra.hotkey, Shortcut::Save(extra.seconds))),
+                .map(|extra| (extra.hotkey.as_str(), Shortcut::Save(extra.seconds))),
         );
         keys.extend(
             config
                 .record_hotkey
                 .iter()
-                .map(|key| (key, Shortcut::Record)),
+                .map(|key| (key.as_str(), Shortcut::Record)),
         );
     }
     let mut failed = Vec::new();
@@ -234,7 +233,7 @@ fn register_shortcuts(engine: &Engine, modes: &[Mode]) -> Vec<Shortcut> {
         });
         if let Err(e) = result {
             log(&format!("hotkey \"{text}\" could not be registered: {e:#}"));
-            failed.push(text.as_str());
+            failed.push(*text);
         }
     }
     engine.set_hotkey_check(protocol::Check {

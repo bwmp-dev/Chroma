@@ -39,6 +39,18 @@ impl Selection {
         clips.cloned().collect()
     }
 
+    /// The files to drag with a clip: all selected ones, if it is one of them.
+    pub fn dragged(&self, path: &Path) -> Vec<PathBuf> {
+        let mut paths = if self.contains(path) {
+            self.paths.iter().cloned().collect()
+        } else {
+            vec![path.to_owned()]
+        };
+        paths.retain(|path| path.is_file());
+        paths.sort();
+        paths
+    }
+
     /// Adds a clip, or removes it. The first one added also adds `current`, if there is one.
     pub fn toggle(&mut self, groups: &[Group], path: &Path, current: Option<&Path>) {
         let is_shown = |path: &&Path| shown(groups).any(|clip| clip.path == *path);

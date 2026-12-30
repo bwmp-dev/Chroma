@@ -353,8 +353,16 @@ impl Window {
             Work::Trim(opened, path, mix, range) => {
                 let clip = path.clone();
                 let running = self.keep_running();
+                let sender = self.player_events.0.clone();
                 self.in_background(
-                    move || details::save_copy(&path, mix.as_ref(), range),
+                    move || {
+                        details::save_copy(&path, mix.as_ref(), range, |percent| {
+                            let event: Delivery =
+                                Box::new(move || Event::Trimming(opened, percent));
+                            // The window may be closed by now.
+                            _ = sender.try_send(event);
+                        })
+                    },
                     move |this, result| {
                         drop(running);
                         let saved = result.is_ok();

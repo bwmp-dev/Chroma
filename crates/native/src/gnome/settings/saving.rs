@@ -1,6 +1,6 @@
-use library::config::Field;
+use library::config::{Field, OPTIONAL_SHORTCUT_HINTS};
 use library::platform;
-use protocol::{SAVE_SHORTCUT_LABEL, SHORTCUT_LABELS};
+use protocol::{OPTIONAL_SHORTCUT_LABELS, SAVE_SHORTCUT_LABEL, SHORTCUT_LABELS};
 
 use super::rows::{
     self, Group, Row, button, field, group, icon_button, note, number, record, row, switch,
@@ -16,6 +16,13 @@ const SHORTCUT_TITLES: [&str; SHORTCUT_LABELS.len()] = [
     "Capture Active Window",
 ];
 
+/// The titles for `OPTIONAL_SHORTCUT_LABELS`.
+const OPTIONAL_SHORTCUT_TITLES: [&str; OPTIONAL_SHORTCUT_LABELS.len()] = [
+    "Record to File",
+    "Capture Last Region",
+    "Capture Full Screen",
+];
+
 fn shortcut_row(
     key: ShortcutKey,
     title: &str,
@@ -25,7 +32,7 @@ fn shortcut_row(
     settings: &Settings,
 ) -> Row {
     let recording = settings.recording == Some(key);
-    let placeholder = if key == ShortcutKey::Record {
+    let placeholder = if matches!(key, ShortcutKey::Optional(_)) {
         "Not Set"
     } else {
         ""
@@ -120,6 +127,18 @@ pub fn shortcut_rows<'a>(settings: &'a Settings, form: &'a Form) -> impl Iterato
             settings,
         )
     })
+}
+
+/// `index` is the one in `OPTIONAL_SHORTCUT_LABELS`.
+fn optional_shortcut_row(index: usize, settings: &Settings, form: &Form) -> Row {
+    shortcut_row(
+        ShortcutKey::Optional(index),
+        OPTIONAL_SHORTCUT_TITLES[index],
+        OPTIONAL_SHORTCUT_HINTS[index],
+        &form.optional_shortcuts[index],
+        move |text| Edit::OptionalShortcut(index, text),
+        settings,
+    )
 }
 
 struct Limit {
@@ -230,19 +249,19 @@ pub fn groups(settings: &Settings, form: &Form) -> Vec<Group> {
     if !form.screenshots_only {
         clips.extend(shortcuts.next());
         clips.extend(extra_rows(settings, form));
-        clips.push(shortcut_row(
-            ShortcutKey::Record,
-            "Record to File",
-            "Starts and stops recording to a file. Instant replay keeps working.",
-            &form.record_shortcut,
-            Edit::RecordShortcut,
-            settings,
-        ));
+        clips.push(optional_shortcut_row(0, settings, form));
+    }
+    let mut screenshots: Vec<_> = shortcuts.collect();
+    if !platform::capture_picker() {
+        screenshots.extend(
+            (1..OPTIONAL_SHORTCUT_TITLES.len())
+                .map(|index| optional_shortcut_row(index, settings, form)),
+        );
     }
     let mut groups = vec![
         group("", vec![replay_row(settings, form)]),
         group("Clip Shortcuts", clips),
-        group("Screenshot Shortcuts", shortcuts.collect()),
+        group("Screenshot Shortcuts", screenshots),
     ];
     groups.extend(storage_groups(settings, form));
     let setup = row(

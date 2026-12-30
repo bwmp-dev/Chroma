@@ -118,7 +118,7 @@ fn run() -> Result<()> {
     let mut updated = Instant::now();
     while !QUIT.load(Ordering::Relaxed) {
         match receiver.recv_timeout(Duration::from_millis(25)) {
-            Ok(Event::Screenshot(mode)) => screenshots::take(&service, mode, false),
+            Ok(Event::Screenshot(mode)) => screenshots::take(&service, mode.into()),
             Ok(Event::Save(seconds)) => save(engine.clone(), seconds),
             Ok(Event::Record) => toggle_recording(engine.clone()),
             Ok(Event::SaveVoice(seconds))
@@ -159,7 +159,7 @@ fn run() -> Result<()> {
                 } else if event.id == tray.record.id() {
                     toggle_recording(engine.clone());
                 } else if let Some(shot) = tray.screenshot(&event.id) {
-                    screenshots::take(&service, shot.mode, shot.save);
+                    screenshots::take(&service, shot);
                 } else if event.id == tray.open.id() {
                     screenshots::open_manager();
                 } else if event.id == tray.quit.id() {

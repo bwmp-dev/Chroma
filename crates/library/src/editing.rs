@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::Command;
 
@@ -146,6 +146,47 @@ pub fn mix(source: &Path, levels: &[(usize, u32)]) -> anyhow::Result<TempDir> {
     Ok(dir)
 }
 
+pub fn join(clips: &[PathBuf], destination: &Path) -> anyhow::Result<()> {
+    let mut mixes = Vec::new();
+    let mut sources = Vec::with_capacity(clips.len());
+    for clip in clips {
+        if media::join::has_standard_audio(clip)? {
+            sources.push(clip.clone());
+        } else {
+            let mixed = mix(clip, &[(0, 100)])?;
+            sources.push(mixed.path().join(MIX_NAME));
+            mixes.push(mixed);
+        }
+    }
+    media::join::join(&sources, destination, |_| Ok(()))
+}
+
+/// Saves a part of a clip as `destination`. Returns how to describe the new file.
+pub fn trim(
+    source: &Path,
+    destination: &Path,
+    (start, end): (f64, f64),
+    mut progress: impl FnMut(u32),
+) -> anyhow::Result<String> {
+    let mut last = None;
+    let cut = media::trim::trim(source, destination, start, end, |value| {
+        let percent = (value * 100.0) as u32;
+        if last.replace(percent) != Some(percent) {
+            progress(percent);
+        }
+        Ok(())
+    })?;
+    let name = destination.file_name().unwrap_or_default().display();
+    let saved = format!("Saved {name} ({:.1} s)", cut.end - cut.start);
+    Ok(match cut.inexact {
+        Some(reason) => format!(
+            "{saved}. It starts {:.1} s early, because the video couldn't be encoded: {reason}",
+            start - cut.start
+        ),
+        None => saved,
+    })
+}
+
 #[cfg(not(windows))]
 fn mix_ffmpeg(source: &Path, output: &Path, levels: &[(usize, u32)]) -> anyhow::Result<()> {
     let mut filter = String::new();
@@ -184,6 +225,11 @@ fn mix_ffmpeg(source: &Path, output: &Path, levels: &[(usize, u32)]) -> anyhow::
             "aac",
             "-b:a",
             "192k",
+            // The recorder's own format, which joining needs.
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
             "-metadata:s:a:0",
             "handler_name=Mix",
         ])

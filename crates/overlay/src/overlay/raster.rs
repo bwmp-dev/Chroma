@@ -253,6 +253,33 @@ impl Canvas<'_> {
         }
     }
 
+    /// Replaces an area with squares of its average colors.
+    fn pixelate(&mut self, area: Rect, side: u32) {
+        let Some(visible) = area.intersection(self.clip) else {
+            return;
+        };
+        for y in (area.top..area.bottom).step_by(side as usize) {
+            for x in (area.left..area.right).step_by(side as usize) {
+                let Some(square) = Rect::at(x, y, side, side).intersection(visible) else {
+                    continue;
+                };
+                let mut sums = [0u64; 3];
+                for y in square.top..square.bottom {
+                    let start = self.index(square.left, y);
+                    for pixel in &self.pixels[start..start + square.width() as usize] {
+                        let [b, g, r, _] = pixel.to_le_bytes();
+                        for (sum, channel) in sums.iter_mut().zip([b, g, r]) {
+                            *sum += u64::from(channel);
+                        }
+                    }
+                }
+                let count = u64::from(square.width()) * u64::from(square.height());
+                let [b, g, r] = sums.map(|sum| ((sum + count / 2) / count) as u8);
+                self.fill(square, u32::from_le_bytes([b, g, r, 0]));
+            }
+        }
+    }
+
     /// Squares on the corners and sides of an area that can be dragged.
     pub fn grips(&mut self, region: Rect, scale: f32) {
         let t = scale.round().max(1.) as u32;
@@ -362,12 +389,13 @@ impl Canvas<'_> {
                     self.fill(Rect::at(x, start.y, 2, size.ceil() as u32), color);
                 }
             }
-            Tool::Box | Tool::Highlight | Tool::Redact => {
+            Tool::Box | Tool::Highlight | Tool::Redact | Tool::Pixelate => {
                 let Some(area) = Rect::between(start, end) else {
                     return;
                 };
                 match mark.tool {
                     Tool::Redact => self.fill(area, 0),
+                    Tool::Pixelate => self.pixelate(area, (12. * scale).round().max(4.) as u32),
                     Tool::Box => self.outline(area, (3. * scale).round() as u32, color),
                     Tool::Highlight => {
                         if let Some(rect) = area.intersection(self.clip) {

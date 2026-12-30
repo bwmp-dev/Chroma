@@ -37,14 +37,13 @@ impl Registration {
                 Ok(manager) => {
                     let mut shortcuts = recorder_shortcuts(config);
                     shortcuts.extend(
-                        protocol::SCREENSHOT_MODES
-                            .into_iter()
-                            .zip(&config.screenshot_hotkeys)
+                        config
+                            .screenshot_shortcuts()
                             .filter(|(mode, _)| modes.contains(mode))
                             .map(|(mode, key)| Shortcut {
                                 id: String::new(),
                                 description: format!("{mode:?} screenshot"),
-                                key: key.clone(),
+                                key: key.into(),
                                 event: Event::Screenshot(mode),
                             }),
                     );

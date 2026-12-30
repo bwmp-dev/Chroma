@@ -9,6 +9,7 @@ use crate::{
     app::{Destination, Mode},
     capture,
     detect::Detector,
+    last_region,
     selection::{COLORS, Frame, Point, Rect, Selection, Tool},
 };
 use anyhow::{Context as _, Result, anyhow, ensure};
@@ -50,6 +51,7 @@ pub struct Overlay {
     font: ab_glyph::FontRef<'static>,
     monitors: Vec<(Rect, f32)>,
     active_monitor: usize,
+    last_region: Option<Rect>,
     #[cfg(target_os = "linux")]
     previous_focus: Option<u32>,
 }
@@ -145,17 +147,15 @@ impl Overlay {
         let detector = Detector::new(&frame, mode, &window);
         let mut selection = Selection::default();
         selection.cursor = frame.pointer;
-        if mode == Mode::Active {
-            selection.region = detector.active();
-        }
-        let anchor = selection.region.map_or(frame.pointer, |r| Point {
-            x: r.left + r.width() / 2,
-            y: r.top + r.height() / 2,
-        });
-        let active_monitor = monitors
-            .iter()
-            .position(|(bounds, _)| bounds.contains(anchor))
-            .unwrap_or(0);
+        let last_region = last_region::load(&frame);
+        selection.region = match mode {
+            Mode::Region | Mode::Controls => None,
+            Mode::Active => detector.active(),
+            Mode::LastRegion => last_region,
+            Mode::FullScreen => Some(monitors[monitor_at(&monitors, frame.pointer)].0),
+        };
+        let anchor = selection.region.map_or(frame.pointer, center);
+        let active_monitor = monitor_at(&monitors, anchor);
         let mut overlay = Self {
             window,
             surface,
@@ -169,6 +169,7 @@ impl Overlay {
             destination,
             monitors,
             active_monitor,
+            last_region,
             font,
             selection,
             icons,
@@ -233,6 +234,12 @@ impl Overlay {
 
     pub fn output(&self) -> Result<image::RgbaImage> {
         let region = self.selection.region.context("Select an area first")?;
+        // A full screen has its own shortcut, so it doesn't replace the area picked before it.
+        if !self.monitors.iter().any(|(bounds, _)| *bounds == region)
+            && let Err(error) = last_region::save(&self.frame, region)
+        {
+            eprintln!("Could not remember the selected area. {error:#}");
+        }
         Ok(paint::output(
             &self.frame,
             &self.selection,
@@ -287,7 +294,16 @@ impl Overlay {
                 (&self.icons, self.destination),
             );
         } else if !self.selection.dragging() {
-            paint::hint(&mut canvas, monitor, scale);
+            paint::hint(&mut canvas, monitor, scale, self.last_region.is_some());
+        }
+        if self.selection.aiming() {
+            paint::magnifier(
+                &mut canvas,
+                &self.frame,
+                self.selection.cursor,
+                monitor,
+                scale,
+            );
         }
         self.window.pre_present_notify();
         pixels.present().map_err(|e| anyhow!("{e}"))
@@ -381,6 +397,17 @@ impl Overlay {
             Key::Named(NamedKey::Enter) if s.region.is_some() => Button::Export(self.destination),
             Key::Character("c" | "C") => Button::Export(Destination::Copy),
             Key::Character("s" | "S") => Button::Export(Destination::Save),
+            Key::Character("f" | "F") if s.region.is_none() => {
+                s.region = Some(self.monitors[self.active_monitor].0);
+                return Action::Continue;
+            }
+            Key::Character("l" | "L") if s.region.is_none() => {
+                if let Some(region) = self.last_region {
+                    s.region = Some(region);
+                    self.active_monitor = monitor_at(&self.monitors, center(region));
+                }
+                return Action::Continue;
+            }
             _ if s.region.is_none() => return Action::Continue,
             Key::Character("u" | "U") if self.modifiers.control_key() => {
                 Button::Export(Destination::Upload)
@@ -398,6 +425,7 @@ impl Overlay {
             Key::Character("t" | "T") => Button::Tool(Tool::Text),
             Key::Character("n" | "N") => Button::Tool(Tool::Step),
             Key::Character("b" | "B") => Button::Tool(Tool::Redact),
+            Key::Character("m" | "M") => Button::Tool(Tool::Pixelate),
             Key::Named(NamedKey::Tab) => {
                 self.flip_toolbar = !self.flip_toolbar;
                 return Action::Continue;
@@ -452,11 +480,7 @@ impl Overlay {
                 }
                 s.motion(point, self.frame.width, self.frame.height);
                 if !s.dragging() && s.region.is_none() {
-                    let previous = self.detector.preview();
                     self.detector.hover(point);
-                    if previous == self.detector.preview() {
-                        return Ok(Action::Continue);
-                    }
                 }
                 Action::Continue
             }
@@ -570,6 +594,20 @@ fn set_dwm_flag(window: &Window, flag: i32, enabled: bool) -> Result<()> {
         "Windows could not prepare the capture overlay ({result:#x})"
     );
     Ok(())
+}
+
+fn center(region: Rect) -> Point {
+    Point {
+        x: region.left + region.width() / 2,
+        y: region.top + region.height() / 2,
+    }
+}
+
+fn monitor_at(monitors: &[(Rect, f32)], point: Point) -> usize {
+    monitors
+        .iter()
+        .position(|(bounds, _)| bounds.contains(point))
+        .unwrap_or(0)
 }
 
 fn edge(value: f64, size: u32) -> u32 {

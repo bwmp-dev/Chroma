@@ -592,11 +592,21 @@ impl LibraryPage {
         let view = &views[item];
         let columns = self.shelf.borrow().columns();
         let new_card = || {
-            Card::new(clone!(
+            let card = Card::new(clone!(
                 #[weak(rename_to = this)]
                 self,
                 move |path, event| this.card_event(path, event)
-            ))
+            ));
+            card.connect_drag(clone!(
+                #[weak(rename_to = this)]
+                self,
+                #[upgrade_or_default]
+                move |path| {
+                    this.stop_preview();
+                    this.selection.borrow().dragged(path)
+                }
+            ));
+            card
         };
         match &*row {
             Row::Heading(label) => view.show(Some(label), columns, new_card),

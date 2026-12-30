@@ -174,7 +174,6 @@ impl TrimRow {
         times.append(&end);
         times.append(&length);
         let (buttons, cancel, save) = edit_buttons(events);
-        save.set_tooltip_text(Some("The copy may start slightly before the chosen time"));
         let root = gtk::Box::builder().spacing(6).build();
         root.append(&times);
         root.append(&buttons);
@@ -203,10 +202,10 @@ impl TrimRow {
             .set_label(&format!("{:.1} s selected", end - start));
         self.cancel.set_sensitive(!edit.saving);
         self.save.set_sensitive(can_save);
-        self.save.set_label(if edit.saving {
-            "Saving…"
+        self.save.set_label(&if edit.saving {
+            format!("Saving… {}%", edit.saved)
         } else {
-            "Save Copy"
+            "Save Copy".into()
         });
     }
 }
@@ -301,6 +300,7 @@ impl SharingRow {
             _ if uploading => "Uploading…",
             Target::Discord(_) => "Making a copy for Discord…",
             Target::Upload => "Preparing the upload…",
+            Target::Gif => "Making a GIF…",
         });
         if let Progress::Encoding(value) = sharing.progress {
             self.progress.set_fraction(value.clamp(0.0, 1.0).into());
@@ -638,7 +638,7 @@ impl DetailsPage {
                 let index = index.expect("all targets are there") as u32;
                 let label = match target {
                     Target::Upload => "Upload and Copy Link".into(),
-                    Target::Discord(_) => target.label(),
+                    Target::Discord(_) | Target::Gif => target.label(),
                 };
                 let item = gio::MenuItem::new(Some(&label), None);
                 let action = format!("win.{SHARE}");

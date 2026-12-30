@@ -84,6 +84,12 @@ pub fn external_link() -> gtk::Image {
     image(EXTERNAL_LINK)
 }
 
+const MERGE: &str = "m8 6 4-4 4 4M12 2v10.3a4 4 0 0 1-1.172 2.872L4 22m16 0-5-5";
+
+pub fn merge() -> gtk::Image {
+    image(MERGE)
+}
+
 pub fn tool(tool: Tool) -> gtk::Image {
     image(path(tool))
 }
@@ -118,6 +124,10 @@ fn path(tool: Tool) -> &'static str {
             "M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.8 10.8 0 0 1-1.444 \
              2.49M14.084 14.158a3 3 0 0 1-4.242-4.242M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 \
              1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143M2 2l20 20"
+        }
+        Tool::Pixelate => {
+            "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM3 9h18M3 15h18\
+             M9 3v18M15 3v18"
         }
         Tool::Crop => "M6 2v14a2 2 0 0 0 2 2h14M18 22V8a2 2 0 0 0-2-2H2",
     }

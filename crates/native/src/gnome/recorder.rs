@@ -143,11 +143,14 @@ impl Recorder {
 
 /// The capture's name capitalized as GNOME menus are.
 pub fn capture_label(capture: Capture) -> &'static str {
-    match (capture.mode, capture.save) {
-        (_, true) => "Save Screenshot as PNG…",
-        (Mode::Region, false) => "Capture Region",
-        (Mode::Controls, false) => "Select Window or Control",
-        (Mode::Active, false) => "Capture Active Window",
+    match capture.mode {
+        _ if capture.save => "Save Screenshot as PNG…",
+        Mode::Region if capture.delay_seconds > 0 => "Capture Region in 5 Seconds",
+        Mode::Region => "Capture Region",
+        Mode::LastRegion => "Capture Last Region",
+        Mode::FullScreen => "Capture Full Screen",
+        Mode::Controls => "Select Window or Control",
+        Mode::Active => "Capture Active Window",
     }
 }
 
@@ -295,7 +298,11 @@ mod tests {
                 .iter()
                 .map(|c| capture_label(*c))
                 .collect::<Vec<_>>(),
-            ["Capture Region", "Save Screenshot as PNG…"]
+            [
+                "Capture Region",
+                "Capture Region in 5 Seconds",
+                "Save Screenshot as PNG…",
+            ]
         );
 
         let paused = running(status(false, true, Vec::new())).commands();
@@ -342,12 +349,21 @@ mod tests {
 
     #[test]
     fn every_capture_has_a_label() {
-        let all = [Mode::Region, Mode::Controls, Mode::Active];
+        let all = [
+            Mode::Region,
+            Mode::Controls,
+            Mode::Active,
+            Mode::LastRegion,
+            Mode::FullScreen,
+        ];
         let labels = recorder::captures(&all).map(capture_label);
         assert_eq!(
             labels.collect::<Vec<_>>(),
             [
                 "Capture Region",
+                "Capture Region in 5 Seconds",
+                "Capture Last Region",
+                "Capture Full Screen",
                 "Select Window or Control",
                 "Capture Active Window",
                 "Save Screenshot as PNG…",

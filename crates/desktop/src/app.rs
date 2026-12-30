@@ -1,4 +1,5 @@
 pub mod batch;
+mod drag;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1547,6 +1548,7 @@ impl ChromaApp {
                             .child(format_duration(d))
                     }),
             );
+        let card = self.drag_out(card, clip.path, cx);
         if !picked {
             return card.into_any_element();
         }

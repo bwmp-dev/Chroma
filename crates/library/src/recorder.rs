@@ -16,28 +16,51 @@ pub struct Capture {
     pub mode: Mode,
     /// Whether to ask where to save it.
     pub save: bool,
+    pub delay_seconds: u32,
 }
 
-const CAPTURES: [Capture; 4] = [
+const CAPTURES: [Capture; 7] = [
     Capture {
         label: "Capture region",
         mode: Mode::Region,
         save: false,
+        delay_seconds: 0,
+    },
+    Capture {
+        label: "Capture region in 5 seconds",
+        mode: Mode::Region,
+        save: false,
+        delay_seconds: 5,
+    },
+    Capture {
+        label: "Capture last region",
+        mode: Mode::LastRegion,
+        save: false,
+        delay_seconds: 0,
+    },
+    Capture {
+        label: "Capture full screen",
+        mode: Mode::FullScreen,
+        save: false,
+        delay_seconds: 0,
     },
     Capture {
         label: "Select window or control",
         mode: Mode::Controls,
         save: false,
+        delay_seconds: 0,
     },
     Capture {
         label: "Capture active window",
         mode: Mode::Active,
         save: false,
+        delay_seconds: 0,
     },
     Capture {
         label: "Save screenshot as PNG…",
         mode: Mode::Region,
         save: true,
+        delay_seconds: 0,
     },
 ];
 
@@ -118,6 +141,7 @@ pub fn take_screenshot(capture: Capture) -> Result<(), String> {
     screenshot_started(protocol::send(&Request::Screenshot(Screenshot {
         mode: capture.mode,
         save: capture.save,
+        delay_seconds: capture.delay_seconds,
     })))
 }
 
@@ -172,9 +196,18 @@ mod tests {
     fn captures_follow_the_supported_modes() {
         let labels = |modes: &[Mode]| captures(modes).map(|c| c.label).collect::<Vec<_>>();
         assert_eq!(
-            labels(&[Mode::Active, Mode::Region, Mode::Controls]),
+            labels(&[
+                Mode::Active,
+                Mode::Region,
+                Mode::Controls,
+                Mode::FullScreen,
+                Mode::LastRegion,
+            ]),
             [
                 "Capture region",
+                "Capture region in 5 seconds",
+                "Capture last region",
+                "Capture full screen",
                 "Select window or control",
                 "Capture active window",
                 "Save screenshot as PNG…",
@@ -182,7 +215,11 @@ mod tests {
         );
         assert_eq!(
             labels(&[Mode::Region]),
-            ["Capture region", "Save screenshot as PNG…"]
+            [
+                "Capture region",
+                "Capture region in 5 seconds",
+                "Save screenshot as PNG…",
+            ]
         );
         assert_eq!(labels(&[Mode::Active]), ["Capture active window"]);
         assert!(labels(&[]).is_empty());

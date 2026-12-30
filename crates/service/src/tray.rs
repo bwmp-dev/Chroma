@@ -29,16 +29,26 @@ impl Tray {
         let menu = Menu::new();
         menu.append_items(&[&open, &save, &record])?;
         let mut shots = Vec::new();
-        for (title, mode, save) in [
-            ("Capture region", Mode::Region, false),
-            ("Select window or control", Mode::Controls, false),
-            ("Capture active window", Mode::Active, false),
-            ("Save screenshot as PNG…", Mode::Region, true),
+        for (title, mode, save, delay_seconds) in [
+            ("Capture region", Mode::Region, false, 0),
+            ("Capture region in 5 seconds", Mode::Region, false, 5),
+            ("Capture last region", Mode::LastRegion, false, 0),
+            ("Capture full screen", Mode::FullScreen, false, 0),
+            ("Select window or control", Mode::Controls, false, 0),
+            ("Capture active window", Mode::Active, false, 0),
+            ("Save screenshot as PNG…", Mode::Region, true, 0),
         ] {
             if modes.contains(&mode) {
                 let item = MenuItem::new(title, true, None);
                 menu.append(&item)?;
-                shots.push((item, Screenshot { mode, save }));
+                shots.push((
+                    item,
+                    Screenshot {
+                        mode,
+                        save,
+                        delay_seconds,
+                    },
+                ));
             }
         }
         menu.append_items(&[&PredefinedMenuItem::separator(), &quit])?;

@@ -82,6 +82,7 @@ pub enum Tool {
     Text,
     Step,
     Redact,
+    Pixelate,
     /// Only for finished screenshots.
     Crop,
 }
@@ -157,6 +158,16 @@ pub struct Selection {
 impl Selection {
     pub fn dragging(&self) -> bool {
         self.drag.is_some()
+    }
+
+    /// Whether the pointer is choosing where the area starts or ends.
+    pub fn aiming(&self) -> bool {
+        match &self.drag {
+            None => self.region.is_none(),
+            Some(Drag::Select { .. }) => true,
+            Some(Drag::Adjust { edges, .. }) => (edges.x, edges.y) != (0, 0),
+            Some(Drag::Draw(_)) => false,
+        }
     }
 
     pub fn draft(&self) -> Option<&Mark> {
@@ -364,6 +375,26 @@ mod tests {
         assert_eq!(s.region, Some(Rect::at(100, 100, 100, 50)));
         drag(&mut s, (100, 100), (80, 80));
         assert_eq!(s.region, Some(Rect::at(80, 80, 120, 70)));
+    }
+
+    #[test]
+    fn aiming_ends_with_the_area_and_returns_on_its_edges() {
+        let mut s = Selection::default();
+        assert!(s.aiming());
+        drag(&mut s, (20, 15), (120, 65));
+        assert!(!s.aiming());
+        for (from, aiming) in [((120, 65), true), ((70, 40), false)] {
+            s.cursor = Point {
+                x: from.0,
+                y: from.1,
+            };
+            s.press(1., None);
+            assert_eq!(s.aiming(), aiming);
+            s.release(false);
+        }
+        s.tool = Tool::Pen;
+        s.press(1., None);
+        assert!(!s.aiming());
     }
 
     #[test]
