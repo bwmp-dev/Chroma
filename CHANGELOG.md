@@ -5,6 +5,12 @@
 
 ### Features
 
+* start trimmed clips on the exact frame you choose ([eea71e1](https://github.com/bwmp-dev/Chroma/commit/eea71e12428856bd3f833b650f7b489209e129bb))
+* save clips of up to a minute as GIFs ([eea71e1](https://github.com/bwmp-dev/Chroma/commit/eea71e12428856bd3f833b650f7b489209e129bb))
+* join several clips into one ([eea71e1](https://github.com/bwmp-dev/Chroma/commit/eea71e12428856bd3f833b650f7b489209e129bb))
+* drag clips and screenshots from the library into other apps ([eea71e1](https://github.com/bwmp-dev/Chroma/commit/eea71e12428856bd3f833b650f7b489209e129bb))
+* capture the last region again, the full screen, or a region after 5 seconds ([eea71e1](https://github.com/bwmp-dev/Chroma/commit/eea71e12428856bd3f833b650f7b489209e129bb))
+* add a magnifier and a Pixelate tool to the screenshot overlay ([eea71e1](https://github.com/bwmp-dev/Chroma/commit/eea71e12428856bd3f833b650f7b489209e129bb))
 * add extra save shortcuts, a save sound and recording to a file ([eb5072c](https://github.com/bwmp-dev/Chroma/commit/eb5072c338572e0eecfb10cf736944861ac4a55a))
 * add line, ellipse, numbered step and crop tools for screenshots ([4ba8766](https://github.com/bwmp-dev/Chroma/commit/4ba8766cf86b0b1106e0d06e0d333f0ddb6798eb))
 * copy text from the selected area on Windows ([7381321](https://github.com/bwmp-dev/Chroma/commit/73813217e6c42f1ba1c18c2b9a46a28e716e0e1e))
